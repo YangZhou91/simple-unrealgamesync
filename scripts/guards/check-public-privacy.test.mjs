@@ -35,6 +35,15 @@ test("generic paths, credential URLs, private material and depot policy", () => 
   assert.deepEqual(scanText("C:/Users/alice/test //DemoDepot/Main/file.uasset https://github.com/YangZhou91/simple-unrealgamesync"), []);
 });
 
+test("real-workplace identity terms are rejected in any casing or path spelling", () => {
+  const terms = ["fictionalstudio", "sampleinternal"];
+  for (const term of terms) {
+    assert.ok(scanText(`fixture mentioning ${term} in prose`, terms).length, term);
+    assert.ok(scanText(`Fixture Mentioning ${term.toUpperCase()} In Prose`, terms).length, term.toUpperCase());
+  }
+  assert.deepEqual(scanText("ExampleGame.uproject and ExampleDepot are fine"), []);
+});
+
 test("index discovery includes staged additions, hidden files, canonical, scripts and spaces", () => {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), "privacy-guard-"));
   execFileSync("git", ["init", "--quiet", root]);

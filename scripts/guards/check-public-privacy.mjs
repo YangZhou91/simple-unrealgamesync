@@ -9,6 +9,9 @@ const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "../..")
 const IMAGE = /\.(png|jpe?g|gif|webp|bmp|tiff?|ico|icns|avif|svg)$/i;
 const DEMO_USER = /^(alice|bob|demo|example|fixture|test|user|username|you|public|default|<[^>]+>)$/i;
 const DEMO_DEPOT = /^(demo\w*|example\w*|fixture\w*|test\w*|depot|mygame|project|mydepot|stream|client(?:_name)?|<[^>]+>)$/i;
+// Supply private terms outside Git, separated by commas or newlines.
+const FORBIDDEN_TERMS = (process.env.SUGS_PRIVATE_TERMS ?? "")
+  .split(/[,\r\n]+/).map(term => term.trim().toLowerCase()).filter(Boolean);
 
 export function isPrivateFile(file) {
   const normalized = file.replaceAll("\\", "/");
@@ -23,7 +26,7 @@ export function isPrivateFile(file) {
  * No path exemptions; credentials and key material are reported without values.
  * Tests needing unsafe strings must construct synthetic values at runtime.
  */
-export function scanText(text) {
+export function scanText(text, privateTerms = FORBIDDEN_TERMS) {
   const findings = [];
   for (const [index, line] of text.split(/\r?\n/).entries()) {
     const normalized = line.replace(/\\+/g, "/");
@@ -38,6 +41,9 @@ export function scanText(text) {
       if (!DEMO_DEPOT.test(match[1])) add("non-demo-depot");
     }
     if (/\b[A-Za-z]+_Stream_[A-Za-z]+_[A-Za-z0-9_]+\b/i.test(line)) add("non-demo-workspace");
+    for (const term of privateTerms) {
+      if (normalized.toLowerCase().includes(term)) add("forbidden-term");
+    }
   }
   return findings;
 }

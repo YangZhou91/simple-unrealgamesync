@@ -2754,7 +2754,7 @@ pub fn parse_changelists(output: &str) -> Vec<ChangelistEntry> {
 //
 // Surfaces ALL files with abnormal p4 status in the ExampleGame structural
 // whitelist (Config/ + Source/ + <project>.uproject), grouped into 5
-// categories. Motivated by ExampleMobile.uproject showing "not in current workspace
+// categories. Motivated by ExampleGame.uproject showing "not in current workspace
 // mapping" after a stream switch stranded files from the prior stream.
 //
 // THREE p4 commands cover all 5 categories (CONTEXT D-mechanism):
@@ -3531,13 +3531,13 @@ Server network estimates: files added/updated/deleted=0/0/0, bytes added/updated
     fn test_parse_reconcile_line_opened_for_edit() {
         // Live `-s` reconcile on an already-opened .uproject: "...#25 - opened for edit"
         let r = parse_reconcile_line(
-            "info: UnrealEngine\\ExampleGame\\ExampleMobile.uproject#25 - opened for edit",
+            "info: UnrealEngine\\ExampleGame\\ExampleGame.uproject#25 - opened for edit",
         );
         assert_eq!(
             r,
             Some((
                 WorkspaceHealthCategory::Differs,
-                "ExampleGame/ExampleMobile.uproject".to_string()
+                "ExampleGame/ExampleGame.uproject".to_string()
             ))
         );
     }
@@ -3818,21 +3818,21 @@ Server network estimates: files added/updated/deleted=0/0/0, bytes added/updated
 
     #[test]
     fn test_build_audit_whitelist_args_discovers_mismatched_uproject_name() {
-        // Live demo workspace: project_dir is ExampleGame, on-disk file is ExampleMobile.uproject.
+        // Live cook workspace: project_dir is ExampleGame, on-disk file is ExampleGameMobile.uproject.
         use std::fs;
-        let tmp_dir = std::env::temp_dir().join("p4_test_audit_whitelist_fy_uproject");
+        let tmp_dir = std::env::temp_dir().join("p4_test_audit_whitelist_mismatched_uproject");
         let _ = fs::remove_dir_all(&tmp_dir);
         let project_dir = tmp_dir.join("UnrealEngine").join("ExampleGame");
         fs::create_dir_all(project_dir.join("Config")).unwrap();
         fs::create_dir_all(project_dir.join("Source")).unwrap();
-        fs::write(project_dir.join("ExampleMobile.uproject"), "{}").unwrap();
+        fs::write(project_dir.join("ExampleGameMobile.uproject"), "{}").unwrap();
 
         let root_str = tmp_dir.to_string_lossy().replace('\\', "/");
         let args = build_audit_whitelist_args(&root_str, "ExampleGame");
         assert!(
             args.iter()
-                .any(|a| a.contains("UnrealEngine/ExampleGame/ExampleMobile.uproject")),
-            "expected discovered ExampleMobile.uproject, not invented ExampleGame.uproject: {args:?}"
+                .any(|a| a.contains("UnrealEngine/ExampleGame/ExampleGameMobile.uproject")),
+            "expected discovered ExampleGameMobile.uproject, got {args:?}"
         );
         assert!(
             args.iter().all(|a| !a.ends_with("/ExampleGame.uproject")),
