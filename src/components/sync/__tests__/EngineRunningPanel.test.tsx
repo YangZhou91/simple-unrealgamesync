@@ -121,7 +121,7 @@ describe("EngineRunningPanel progress boundary + precision", () => {
     expect(screen.getAllByText("latest raw line")).toHaveLength(2);
   });
 
-  it("current === total renders exactly 100 with the honest overrun count", () => {
+  it("current === total stays at 99 while running with the honest overrun count", () => {
     const t = makeT("en");
     renderWithI18n(
       <EngineRunningPanel
@@ -129,28 +129,28 @@ describe("EngineRunningPanel progress boundary + precision", () => {
         progress={{ current: 250, total: 250, currentFile: "f.cpp" }}
       />,
     );
-    expect(progressNumberText()).toBe("100%");
+    expect(progressNumberText()).toBe("99%");
     expect(screen.getByText(t("sync.files.overrun", { n: 250 }))).toBeDefined();
   });
 
-  it("a large equal pair (4000000/4000000) renders exactly 100", () => {
+  it("a large equal pair stays at 99 until terminal success", () => {
     renderWithI18n(
       <EngineRunningPanel
         {...baseProps}
         progress={{ current: 4000000, total: 4000000, currentFile: "f.cpp" }}
       />,
     );
-    expect(progressNumberText()).toBe("100%");
+    expect(progressNumberText()).toBe("99%");
   });
 
-  it("current > total (the estimate was outrun) never renders above 100", () => {
+  it("overrun stays below 100 while active", () => {
     renderWithI18n(
       <EngineRunningPanel
         {...baseProps}
         progress={{ current: 1500, total: 1000, currentFile: "f.cpp" }}
       />,
     );
-    expect(progressNumberText()).toBe("100%");
+    expect(progressNumberText()).toBe("99%");
   });
 });
 

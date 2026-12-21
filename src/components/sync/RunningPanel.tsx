@@ -182,8 +182,8 @@ export function RunningPanel({
     } else {
       mode = "countBar";
     }
-    const countPct = progress.total > 0 ? (progress.current / progress.total) * 100 : 0;
-    const bytePct = bytesTotal > 0 ? Math.min(100, (bytesDone / bytesTotal) * 100) : 0;
+    const countPct = progress.total > 0 ? Math.min(99, Math.max(0, (progress.current / progress.total) * 100)) : 0;
+    const bytePct = bytesTotal > 0 ? Math.min(99, Math.max(0, (bytesDone / bytesTotal) * 100)) : 0;
     const barPct = prep || isIndeterminate ? -1 : showByteBar ? bytePct : countPct;
     info(
       `[ui] render step=${currentStep} mode=${mode} barPct=${barPct >= 0 ? barPct.toFixed(1) : "indet"} current=${progress.current}/${progress.total} bytesDone=${bytesDone} bytesTotal=${progress.bytesTotal ?? "null"} bytesRate=${progress.bytesRate ?? "null"}`,

@@ -48,6 +48,7 @@ pub struct SampledBytes {
 pub struct DiskUsageSampler {
     sys: sysinfo::System,
     pid: sysinfo::Pid,
+    start_time: Option<u64>,
     last_written: u64,
     accumulated: u64,
     last_at: Instant,
@@ -60,6 +61,7 @@ impl DiskUsageSampler {
         Self {
             sys: sysinfo::System::new_all(),
             pid: sysinfo::Pid::from(pid as usize),
+            start_time: None,
             last_written: 0,
             accumulated: 0,
             last_at: Instant::now(),
@@ -77,8 +79,11 @@ impl DiskUsageSampler {
         // no longer reports the pid (process truly gone).
         let pids = [self.pid];
         self.sys
-            .refresh_processes(sysinfo::ProcessesToUpdate::Some(&pids), false);
+            .refresh_processes(sysinfo::ProcessesToUpdate::Some(&pids), true);
         let proc = self.sys.process(self.pid)?;
+        let started=proc.start_time();
+        if let Some(expected)=self.start_time { if expected!=started {return None;} }
+        self.start_time=Some(started);
         let du = proc.disk_usage();
         // Read the CUMULATIVE counter, not `written_bytes` (which is per-refresh
         // since the last call). We delta the cumulative ourselves below; reading
@@ -89,7 +94,7 @@ impl DiskUsageSampler {
         // reset yields delta 0, never underflow; accumulated stays monotonic.
         let delta = current.saturating_sub(self.last_written);
         self.last_written = current;
-        self.accumulated += delta;
+        self.accumulated = self.accumulated.saturating_add(delta);
         // Clamp elapsed to >=1ms to avoid div-by-zero on sub-millisecond ticks.
         let elapsed = self.last_at.elapsed().as_secs_f64().max(0.001);
         self.last_at = Instant::now();

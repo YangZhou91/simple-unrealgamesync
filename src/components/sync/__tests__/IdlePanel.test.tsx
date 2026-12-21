@@ -935,3 +935,10 @@ describe("IdlePanel enginePath conditional render (Phase 31)", () => {
     expect(screen.queryByText(t("sync.enginePath.none"))).toBeNull();
   });
 });
+
+it("shows unknown status on failed P4 check even when an old zero count exists", () => {
+  const t = makeT("en");
+  renderWithI18n(<IdlePanel {...baseProps} behindInfo={{ behind: 0 }} behindFailed />);
+  expect(screen.getByText(t("sync.behind.failed"))).toBeDefined();
+  expect(screen.queryByText(t("sync.behind.badgeUpToDate"))).toBeNull();
+});

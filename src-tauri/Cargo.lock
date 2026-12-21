@@ -3916,6 +3916,7 @@ name = "simple-unrealgamesync"
 version = "1.9.0"
 dependencies = [
  "chrono",
+ "libc",
  "log",
  "regex",
  "serde",

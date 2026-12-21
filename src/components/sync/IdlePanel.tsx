@@ -30,6 +30,7 @@ interface IdlePanelProps {
   gitBranchLoading: boolean;
   behindInfo: P4BehindInfo | null;
   behindLoading: boolean;
+  behindFailed?: boolean;
   // Optional with defaults so existing test fixtures (and any other caller)
   // keep type-checking — App.tsx always threads both. null stream renders the
   // pinned `classic client` placeholder; null p4Client renders an empty Client
@@ -78,6 +79,7 @@ export function IdlePanel({
   gitBranchLoading,
   behindInfo,
   behindLoading,
+  behindFailed = false,
   syncEngine = false,
   onSyncEngineChange = () => {},
   lastSyncWarnings = [],
@@ -126,6 +128,8 @@ export function IdlePanel({
                   <Loader2 className="h-4 w-4 animate-spin" />
                   {t("sync.behind.checking")}
                 </span>
+              ) : behindFailed ? (
+                <span role="status" className="min-w-0 text-xs text-warning">{t("sync.behind.failed")}</span>
               ) : behindInfo?.behind ? (
                 <>
                   <span className="inline-flex items-center gap-2 rounded-md bg-warning-surface px-2.5 py-1 text-xs text-warning">

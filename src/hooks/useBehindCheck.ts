@@ -10,6 +10,7 @@ import * as commands from "@/lib/commands";
 export function useBehindCheck() {
   const [behindInfo, setBehindInfo] = useState<P4BehindInfo | null>(null);
   const [behindLoading, setBehindLoading] = useState(false);
+  const [behindFailed, setBehindFailed] = useState(false);
   // Incrementing counter — a stale in-flight result is discarded if the id
   // captured at call start no longer matches the current ref.
   const requestIdRef = useRef(0);
@@ -17,16 +18,20 @@ export function useBehindCheck() {
   const runCheck = useCallback(async (workspaceId: string) => {
     const id = ++requestIdRef.current;
     setBehindLoading(true);
+    setBehindFailed(false);
     try {
       const result = await commands.checkSyncBehind(workspaceId);
       // Only apply if this is still the latest request.
       if (id === requestIdRef.current) {
         setBehindInfo(result);
+        setBehindFailed(false);
         setBehindLoading(false);
       }
     } catch (e) {
       console.error("Behind-check failed:", e);
       if (id === requestIdRef.current) {
+        setBehindInfo(null);
+        setBehindFailed(true);
         setBehindLoading(false);
       }
     }
@@ -36,6 +41,7 @@ export function useBehindCheck() {
   const cancel = useCallback(() => {
     requestIdRef.current++;
     setBehindInfo(null);
+    setBehindFailed(false);
     setBehindLoading(false);
     void commands.cancelSyncBehind().catch(() => {});
   }, []);
@@ -43,6 +49,7 @@ export function useBehindCheck() {
   return {
     behindInfo,
     behindLoading,
+    behindFailed,
     runCheck,
     clear: cancel,
     cancel,

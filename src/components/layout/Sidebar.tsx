@@ -53,6 +53,7 @@ function CommitSubject({ subject }: { subject: string }) {
 interface SidebarProps {
   workspaces: WorkspaceConfig[];
   selectedId: string | null;
+  p4CheckState?: "unknown" | "checking" | "failed" | "ready";
   currentCl: string | null;
   isBusy: boolean;
   onSelect: (id: string) => void;
@@ -75,6 +76,7 @@ interface SidebarProps {
 export function Sidebar({
   workspaces,
   selectedId,
+  p4CheckState = "unknown",
   currentCl,
   isBusy,
   onSelect,
@@ -168,8 +170,8 @@ export function Sidebar({
           {t("workspace.sidebar.settingsAria")}
         </Button>
         <div className="mt-3.5 flex items-center gap-2 text-xs text-muted-foreground narrow:mt-0">
-          <span className="h-1.5 w-1.5 rounded-full bg-success" aria-label={t("workspace.sidebar.connectedAria")} />
-          {t("workspace.sidebar.perforceReady")}
+          <span className={`h-1.5 w-1.5 rounded-full ${p4CheckState === "ready" ? "bg-success" : p4CheckState === "failed" ? "bg-warning" : "bg-muted-foreground"}`} aria-label={t(p4CheckState === "ready" ? "workspace.sidebar.connectedAria" : "workspace.sidebar.unverifiedAria")} />
+          {t(p4CheckState === "ready" ? "workspace.sidebar.perforceReady" : p4CheckState === "failed" ? "workspace.sidebar.perforceUnavailable" : p4CheckState === "checking" ? "workspace.sidebar.perforceChecking" : "workspace.sidebar.perforceUnknown")}
         </div>
         <div className="mt-2 flex items-center justify-between gap-1 narrow:mt-0">
           <Button
@@ -216,7 +218,9 @@ export function Sidebar({
           </Dialog>
 
           {/* Update button / badge */}
-          {updaterInfo.state === "available" ? (
+          {updaterInfo.state === "unsupported" ? (
+            <span className="shrink-0 text-caption text-muted" title={t("layout.updater.manualDebianTitle")}>{t("layout.updater.manualDebian")}</span>
+          ) : updaterInfo.state === "available" ? (
             <button
               onClick={onCheckUpdate}
               className="flex shrink-0 items-center gap-1 text-xs text-info hover:text-info/80 transition-colors cursor-pointer"
