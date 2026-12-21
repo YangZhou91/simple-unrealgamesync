@@ -184,21 +184,23 @@ pub fn build_p4_sync_args(
     project_dir: &str,
     target_cl: &Option<String>,
 ) -> Vec<String> {
-    let mut args = vec!["sync".to_string()];
-
-    if options.parallel_threads > 1 {
-        args.push(format!("--parallel=threads={}", options.parallel_threads));
-    }
-
     let workspace_root_scope = target_cl.is_some() && options.include_engine;
     let paths =
         resolve_non_excluded_paths(root_path, project_dir, &options.exclusions, workspace_root_scope);
+    sync_args_for_scopes(options, &paths, target_cl)
+}
+
+fn sync_args_for_scopes(options: &SyncOptions, paths: &[String], target_cl: &Option<String>) -> Vec<String> {
+    let mut args = vec!["sync".to_string()];
+    if options.parallel_threads > 1 {
+        args.push(format!("--parallel=threads={}", options.parallel_threads));
+    }
     let cl_suffix = match target_cl {
         Some(cl) => format!("@{}", cl),
         None => String::new(),
     };
 
-    for path in &paths {
+    for path in paths {
         args.push(format!("{}{}", path, cl_suffix));
     }
 
@@ -387,6 +389,42 @@ fn p4_command(program:&std::path::Path,workspace:&WorkspaceConfig,progress:bool)
     let mut args=p4_global_args(workspace);args.pop();
     cmd.args(args).arg(root).stdin(Stdio::null()).kill_on_drop(true);
     cmd
+}
+
+/// Avoid Windows CreateProcess's command-line limit for depots with large
+/// numbers of literal files under an excluded ancestor. The exact file specs
+/// are written one per line using exclusive creation and deleted on drop.
+struct ScopeManifest(std::path::PathBuf);
+impl Drop for ScopeManifest {
+    fn drop(&mut self) { let _ = std::fs::remove_file(&self.0); }
+}
+
+fn append_scoped_args(cmd: &mut Command, flags: &[String], paths: &[String]) -> Result<Option<ScopeManifest>, AppError> {
+    use std::io::Write;
+    if paths.is_empty() || paths.iter().any(|p| p.is_empty() || p.chars().any(char::is_control)) { return Err(empty_sync_scope()); }
+    let length = flags.iter().chain(paths).map(|p| p.encode_utf16().count() + 4).sum::<usize>();
+    if length < 12000 {
+        cmd.args(flags).args(paths);
+        return Ok(None);
+    }
+    let path = std::env::temp_dir().join(format!("simpleugs-scope-{}.txt", uuid::Uuid::new_v4()));
+    let mut open = std::fs::OpenOptions::new();
+    open.write(true).create_new(true);
+    #[cfg(unix)] {
+        use std::os::unix::fs::OpenOptionsExt;
+        open.mode(0o600);
+    }
+    let mut file = open.open(&path)?;
+    let manifest = ScopeManifest(path);
+    for spec in paths { writeln!(file, "{spec}")?; }
+    file.flush()?;
+    cmd.arg("-x").arg(&manifest.0).args(flags);
+    Ok(Some(manifest))
+}
+
+fn append_sync_args(cmd: &mut Command, args: &[String]) -> Result<Option<ScopeManifest>, AppError> {
+    let first_spec = args.iter().enumerate().skip(1).find(|(_, a)| !a.starts_with('-')).map(|(i, _)| i).ok_or_else(empty_sync_scope)?;
+    append_scoped_args(cmd, &args[..first_spec], &args[first_spec..])
 }
 
 async fn stop_audit_child<T>(child:&mut tokio::process::Child,reader:&tokio::task::JoinHandle<T>,stage:&str)->Result<(),AppError>{
@@ -601,6 +639,244 @@ impl P4Executor {
     /// collection code does NOT touch them (SC#2). The drain closures return
     /// their finalized `Vec<WarningEntry>`; the select! success arm merges the
     /// two via `merge_warning_lists` (recap-at-500 internal) before returning.
+    /// Read a small, tagged server metadata query. A warning other than an
+    /// empty match or a failed/cancelled command cannot authorize writes.
+    async fn scope_query(&self, workspace: &WorkspaceConfig, args: &[String], field: &str,
+                         cancel: &CancellationToken) -> Result<Vec<String>, AppError> {
+        use tokio::io::AsyncReadExt;
+        if cancel.is_cancelled() { return Err(AppError::Cancelled); }
+        let mut cmd = p4_command(&self.program, workspace, false);
+        cmd.arg("-ztag").args(args).stdout(Stdio::piped()).stderr(Stdio::piped());
+        let mut child = spawn_with_retry(&mut cmd).await.map_err(AppError::ProcessSpawn)?;
+        let mut stdout = child.stdout.take().ok_or_else(empty_sync_scope)?;
+        let mut stderr = child.stderr.take().ok_or_else(empty_sync_scope)?;
+        let mut out = Vec::new();
+        let mut err = Vec::new();
+        let result = tokio::select! {
+            _ = cancel.cancelled() => None,
+            result = tokio::time::timeout(std::time::Duration::from_secs(120), async {
+                tokio::try_join!(stdout.read_to_end(&mut out), stderr.read_to_end(&mut err), child.wait())
+            }) => Some(result)
+        };
+        let status = match result {
+            None => { cancel_child(&mut child).await?; return Err(AppError::Cancelled); }
+            Some(Err(_)) => { cancel_child(&mut child).await?; return Err(AppError::Process("P4 scope discovery timed out".into())); }
+            Some(Ok(Err(e))) => { let _ = cancel_child(&mut child).await; return Err(AppError::ProcessSpawn(e)); }
+            Some(Ok(Ok((_, _, status)))) => status,
+        };
+        let out = std::str::from_utf8(&out).map_err(|_| AppError::Process("Invalid UTF-8 in P4 scope discovery".into()))?;
+        let prefix = format!("info1: {field} ");
+        let mut rows = Vec::new();
+        let mut saw_exit = false;
+        if !status.success() || !err.is_empty() {
+            warn!("[p4 scope] failed: {}", crate::utils::redact::redact(&format!("{} {}", out.lines().find(|l| l.starts_with("error:")).unwrap_or(""), String::from_utf8_lossy(&err))));
+            return Err(AppError::Process("P4 scope discovery failed; no sync started".into()));
+        }
+        for line in out.lines() {
+            if let Some(value) = line.strip_prefix(&prefix) {
+                if value.is_empty() || value.chars().any(char::is_control) { return Err(empty_sync_scope()); }
+                rows.push(value.to_owned());
+            } else if line == "exit: 0" {
+                saw_exit = true;
+            } else if line.starts_with("error:") ||
+                (line.starts_with("warning:") &&
+                    !line.to_ascii_lowercase().ends_with(" - no such file(s).") &&
+                    !(args.iter().any(|a| a == "-Ro") && line.to_ascii_lowercase().ends_with(" - file(s) not opened on this client."))) ||
+                line.starts_with("info1: unmap") || line.starts_with("exit:") ||
+                (!line.is_empty() && !line.starts_with("warning:") &&
+                    !(field == "path" && (line.starts_with("info1: depotFile ") || line.starts_with("info1: clientFile ")))) {
+                warn!("[p4 scope] {}", crate::utils::redact::redact(line));
+                return Err(AppError::Process("P4 scope discovery incomplete; no sync started".into()));
+            }
+        }
+        if !saw_exit { return Err(AppError::Process("P4 scope discovery produced no terminal status".into())); }
+        Ok(rows)
+    }
+
+    /// Ask the server for only immediate children of exclusion ancestors.
+    /// Entire missing directories and root files are included without walking
+    /// or trusting the local filesystem. -D includes deleted depot directories
+    /// so target-CL rollback and removal are not silently lost.
+    async fn server_sync_scopes(&self, workspace: &WorkspaceConfig, options: &SyncOptions,
+                                cancel: &CancellationToken) -> Result<Vec<String>, AppError> {
+        use crate::services::p4_paths::{compare, excluded_or_split, literal, mapped_child, safe_relative};
+        let workspace_scope = options.target_cl.is_some() && options.include_engine;
+        if options.exclusions.is_empty() && !workspace_scope {
+            return Ok(vec!["//...".into()]);
+        }
+        let project = safe_relative(&workspace.project_dir).ok_or_else(empty_sync_scope)?;
+        let exclusions = options.exclusions.iter().map(|x| safe_relative(x).ok_or_else(empty_sync_scope))
+            .collect::<Result<Vec<_>, _>>()?;
+        // Discover the actual mapped project layout even if it was completely
+        // erased. Both mapped layouts are ambiguous, so do not widen scope.
+        let mut project_roots = Vec::new();
+        for candidate in [format!("UnrealEngine/{project}"), project.clone()] {
+            let spec = literal(&candidate, true).ok_or_else(empty_sync_scope)?;
+            let query = vec!["fstat".into(), "-m".into(), "1".into(), "-T".into(), "clientFile".into(), spec];
+            if !self.scope_query(workspace, &query, "clientFile", cancel).await?.is_empty() {
+                project_roots.push(candidate);
+            }
+        }
+        if project_roots.len() > 1 || (project_roots.is_empty() && (!workspace_scope || !exclusions.is_empty())) {
+            return Err(AppError::Process("Cannot unambiguously identify mapped project; sync not started".into()));
+        }
+        let mut excluded = Vec::new();
+        let mut pending = Vec::new();
+        if let Some(project_root) = project_roots.first() {
+            excluded.extend(exclusions.iter().map(|e| format!("{project_root}/{e}")));
+            if !workspace_scope || !compare(project_root).starts_with(&format!("{}/", compare("UnrealEngine"))) {
+                pending.push(project_root.clone());
+            }
+        }
+        if workspace_scope {
+            excluded.push("UnrealEngine/Engine/Binaries".into());
+            pending.push("UnrealEngine".into());
+        }
+        let mut result = std::collections::BTreeSet::new();
+        while let Some(parent) = pending.pop() {
+            if cancel.is_cancelled() { return Err(AppError::Cancelled); }
+            let (excluded_parent, split) = excluded_or_split(&parent, &excluded);
+            if excluded_parent { continue; }
+            if !split {
+                result.insert(literal(&parent, true).ok_or_else(empty_sync_scope)?);
+                continue;
+            }
+            let pat = format!("{}/*", literal(&parent, false).ok_or_else(empty_sync_scope)?);
+            let query = vec!["fstat".into(), "-T".into(), "clientFile".into(), pat.clone()];
+            for path in self.scope_query(workspace, &query, "clientFile", cancel).await? {
+                let rel = mapped_child(&workspace.root_path, &parent, &path, false).ok_or_else(empty_sync_scope)?;
+                if !excluded_or_split(&rel, &excluded).0 {
+                    result.insert(literal(&rel, false).ok_or_else(empty_sync_scope)?);
+                }
+            }
+            let query = vec!["dirs".into(), "-C".into(), "-D".into(), pat];
+            let dirs = self.scope_query(workspace, &query, "dir", cancel).await?;
+            // Map directory specs through the current client rather than
+            // guessing a local path from depot names, including stream views.
+            for chunk in dirs.chunks(24) {
+                let mut query = vec!["where".to_string()];
+                for dir in chunk {
+                    if !dir.starts_with("//") || dir.contains("...") || dir.contains('#') || dir.contains('@') || dir.contains('*') {
+                        return Err(empty_sync_scope());
+                    }
+                    query.push(format!("{dir}/..."));
+                }
+                let paths = self.scope_query(workspace, &query, "path", cancel).await?;
+                if paths.len() != chunk.len() { return Err(empty_sync_scope()); }
+                for path in paths {
+                    let rel = mapped_child(&workspace.root_path, &parent, &path, true).ok_or_else(empty_sync_scope)?;
+                    if !excluded_or_split(&rel, &excluded).0 { pending.push(rel); }
+                }
+            }
+        }
+        if result.is_empty() { return Err(empty_sync_scope()); }
+        Ok(result.into_iter().collect())
+    }
+
+    /// P4 clean deliberately ignores all pending opens. Detect lost local
+    /// bytes in included pending add/edit/integrate/move-add records without
+    /// reverting, recreating, or treating intended deletes as corruption.
+    async fn verify_opened_files_present(&self, workspace: &WorkspaceConfig,
+        scopes: &[String], cancel: &CancellationToken) -> Result<(), AppError> {
+        use crate::services::p4_paths::{compare, literal, safe_relative};
+        let root = workspace.root_path.replace('\\', "/");
+        let prefix = format!("{}/", root.trim_end_matches('/'));
+        let mut missing = 0usize;
+        for chunk in scopes.chunks(24) {
+            let mut args = vec!["fstat".into(), "-Ro".into(), "-F".into(),
+                "^(action=delete | action=move/delete)".into(), "-T".into(), "clientFile".into()];
+            args.extend(chunk.iter().cloned());
+            let paths = self.scope_query(workspace, &args, "clientFile", cancel).await?;
+            for local in paths {
+                if cancel.is_cancelled() { return Err(AppError::Cancelled); }
+                let local = local.replace('\\', "/");
+                let rel = local.split('/').skip(prefix.trim_end_matches('/').split('/').count())
+                    .collect::<Vec<_>>().join("/");
+                let rel = safe_relative(&rel).ok_or_else(empty_sync_scope)?;
+                let spec = literal(&rel, false).ok_or_else(empty_sync_scope)?;
+                if !compare(&local).starts_with(&compare(&prefix)) ||
+                    !chunk.iter().any(|scope| scope == "//..." ||
+                        compare(scope) == compare(&spec) ||
+                        scope.strip_suffix("/...").is_some_and(|p| compare(&spec).starts_with(&format!("{}/", compare(p))))) {
+                    return Err(AppError::Process("P4 opened-file verification returned a path outside the approved scope".into()));
+                }
+                match std::fs::symlink_metadata(std::path::Path::new(&local)) {
+                    Ok(metadata) if metadata.is_file() || metadata.file_type().is_symlink() => {},
+                    Ok(_) => { missing += 1; },
+                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => { missing += 1; },
+                    Err(e) => return Err(AppError::Process(format!("Cannot verify local opened-file existence: {}", e.kind()))),
+                }
+            }
+        }
+        if missing != 0 {
+            return Err(AppError::Process(format!(
+                "P4 workspace incomplete: {missing} opened files are missing locally. Review pending changes; unshelved edits cannot be recovered from depot history.")));
+        }
+        Ok(())
+    }
+
+    /// Native missing-only clean pass. -d is essential: without it clean
+    /// could delete untracked files or overwrite edits. P4 skips opened files.
+    /// Stream output rather than buffering millions of recovery records.
+    async fn clean_missing(&self, workspace: &WorkspaceConfig, scopes: &[String],
+                           preview: bool, cancel: &CancellationToken,
+                           channel: Option<&CountingChannel>, pm: Option<&Arc<ProcessManager>>) -> Result<u64, AppError> {
+        if cancel.is_cancelled() { return Err(AppError::Cancelled); }
+        let mut cmd = p4_command(&self.program, workspace, false);
+        let mut flags = vec!["clean".to_owned()];
+        if preview { flags.push("-n".into()); }
+        flags.extend(["-d".into(), "-I".into()]);
+        let _manifest = append_scoped_args(&mut cmd, &flags, scopes)?;
+        cmd.stdout(Stdio::piped()).stderr(Stdio::piped());
+        let mut child = spawn_with_retry(&mut cmd).await.map_err(AppError::ProcessSpawn)?;
+        if let (Some(pm), Some(id)) = (pm, child.id()) { pm.track_pid(id).await; }
+        let mut stdout = BufReader::new(child.stdout.take().ok_or_else(empty_sync_scope)?).lines();
+        let mut stderr = BufReader::new(child.stderr.take().ok_or_else(empty_sync_scope)?).lines();
+        let read_stdout = async {
+            let mut count = 0u64;
+            let mut problem = false;
+            while let Some(line) = stdout.next_line().await? {
+                if line.starts_with("info: ") && line.contains(" - refreshing ") {
+                    count = count.saturating_add(1);
+                    if !preview && count % 500 == 0 {
+                        if let Some(channel) = channel {
+                            let _ = channel.send(SyncEvent::LogLine { line: format!("Missing files restored: {count}"), stream: "stdout".into() });
+                        }
+                    }
+                } else if line == "exit: 0" || (line.starts_with("warning:") && line.to_ascii_lowercase().ends_with("no file(s) to reconcile.")) || line.is_empty() {
+                    // Normal no-op and exit markers.
+                } else {
+                    if !problem { warn!("[p4 missing recovery] {}", crate::utils::redact::redact(&line)); }
+                    problem = true;
+                }
+            }
+            Ok::<_, std::io::Error>((count, problem))
+        };
+        let read_stderr = async {
+            let mut problem = false;
+            while let Some(line) = stderr.next_line().await? {
+                if !line.trim().is_empty() {
+                    if !problem { warn!("[p4 missing recovery] {}", crate::utils::redact::redact(&line)); }
+                    problem = true;
+                }
+            }
+            Ok::<_, std::io::Error>(problem)
+        };
+        let result = tokio::select! {
+            _ = cancel.cancelled() => None,
+            result = async { tokio::try_join!(read_stdout, read_stderr, child.wait()) } => Some(result),
+        };
+        let ((count, output_problem), stderr_problem, status) = match result {
+            None => { cancel_child(&mut child).await?; return Err(AppError::Cancelled); }
+            Some(Err(e)) => { let _ = cancel_child(&mut child).await; return Err(AppError::ProcessSpawn(e)); }
+            Some(Ok(v)) => v,
+        };
+        if !status.success() || output_problem || stderr_problem {
+            return Err(AppError::Process("P4 missing-file recovery/verification failed; review the log before retrying".into()));
+        }
+        Ok(count)
+    }
+
     pub async fn sync(
         &self,
         workspace: &WorkspaceConfig,
@@ -617,12 +893,8 @@ impl P4Executor {
             validate_target_cl(cl)?;
         }
 
-        let args = build_p4_sync_args(
-            options,
-            &workspace.root_path,
-            &workspace.project_dir,
-            &options.target_cl,
-        );
+        let scopes = self.server_sync_scopes(workspace, options, &cancel).await?;
+        let args = sync_args_for_scopes(options, &scopes, &options.target_cl);
         if !sync_has_file_spec(&args) { return Err(empty_sync_scope()); }
         let args_refs: Vec<&str> = args.iter().map(|s| s.as_str()).collect();
 
@@ -631,7 +903,7 @@ impl P4Executor {
         // separate user decision — it silently disables --parallel), and add
         // `-s` via the shared globals so every stdout line is severity-tagged.
         let mut cmd = p4_command(&self.program, workspace, true);
-        cmd.args(&args_refs);
+        let _manifest = append_sync_args(&mut cmd, &args)?;
 
         let mut child = spawn_with_retry(
             cmd.stdin(Stdio::null())
@@ -1074,6 +1346,9 @@ impl P4Executor {
                 if !status.success() {
                     // D-06: exit-0 only — drop warnings on non-zero exit. The
                     // raw lines remain on disk in sync-<run_id>.log (T-13-07).
+                    for warning in stdout_warnings.iter().chain(stderr_warnings.iter()).take(10) {
+                        warn!("[p4 sync failure] {}", crate::utils::redact::redact(&warning.message));
+                    }
                     return Err(AppError::P4Command(status.code()));
                 }
                 if target_incomplete.load(Ordering::Relaxed) {return Err(AppError::Process("Target changelist not fully synced: an open edit at a later revision was not changed. Local edits were preserved; review them before retrying.".into()));}
@@ -1100,7 +1375,24 @@ impl P4Executor {
             }
         };
 
-        let total = file_count.load(Ordering::Relaxed);
+        let mut total = file_count.load(Ordering::Relaxed);
+        // A successful increment is not proof of local completeness: the
+        // have list can still point to files manually deleted from disk.
+        // Clean runs only after successful sync at the requested revision.
+        // Do not pass @CL to clean: it restores precisely the new have state.
+        let missing = self.clean_missing(workspace, &scopes, true, &cancel, None, process_manager.as_ref()).await?;
+        if missing > 0 {
+            let _ = channel.send(SyncEvent::LogLine {
+                line: format!("Recovering {missing} missing files from Perforce"), stream: "stdout".into(),
+            });
+            let restored = self.clean_missing(workspace, &scopes, false, &cancel, Some(channel), process_manager.as_ref()).await?;
+            let remaining = self.clean_missing(workspace, &scopes, true, &cancel, None, process_manager.as_ref()).await?;
+            if remaining != 0 {
+                return Err(AppError::Process(format!("P4 workspace incomplete: {remaining} missing included files remain")));
+            }
+            total = total.saturating_add(restored);
+        }
+        self.verify_opened_files_present(workspace, &scopes, &cancel).await?;
         // AGG-18: the tuple `(files_synced, merged_warnings)` flows back to
         // the orchestrator's p4_sync() helper.
         Ok((total, merged))
@@ -1705,7 +1997,8 @@ impl P4Executor {
         // `count_engine_sync` reuses exactly one body; the public signature and
         // behaviour are unchanged, so the three existing call sites stay
         // byte-identical (delegation guard).
-        let args=build_p4_sync_args(options,&workspace.root_path,&workspace.project_dir,&options.target_cl);
+        let scopes = self.server_sync_scopes(workspace, options, &cancel).await?;
+        let args = sync_args_for_scopes(options, &scopes, &options.target_cl);
         if !sync_has_file_spec(&args) { return Err(empty_sync_scope()); }
         let full_args=insert_sync_flag(&args,"-n");
         self.dry_run_sync_with_args(workspace, &full_args, cancel, process_manager)
@@ -1740,7 +2033,8 @@ impl P4Executor {
 
         let args_refs: Vec<&str> = full_args.iter().map(|s| s.as_str()).collect();
 
-        let mut cmd = self.build_p4_command(workspace, &args_refs);
+        let mut cmd = p4_command(&self.program, workspace, false);
+        let _manifest = append_sync_args(&mut cmd, full_args)?;
         let mut child = spawn_with_retry(cmd.stdout(Stdio::piped()).stderr(Stdio::null()))
             .await
             .map_err(AppError::ProcessSpawn)?;
@@ -1870,7 +2164,9 @@ impl P4Executor {
         // -n insertion shape. Delegates to the shared
         // `sync_n_total_bytes_with_args`; the public signature/behaviour are
         // unchanged, so the existing call site stays byte-identical.
-        let args=build_p4_sync_args(options,&workspace.root_path,&workspace.project_dir,&options.target_cl);
+        let cancel = CancellationToken::new();
+        let scopes = tokio::time::timeout(std::time::Duration::from_secs(60), self.server_sync_scopes(workspace, options, &cancel)).await.ok()?.ok()?;
+        let args = sync_args_for_scopes(options, &scopes, &options.target_cl);
         if !sync_has_file_spec(&args) { return None; }
         let full_args=insert_sync_flag(&args,"-N");
         self.sync_n_total_bytes_with_args(workspace, &full_args)
@@ -1886,14 +2182,13 @@ impl P4Executor {
         workspace: &WorkspaceConfig,
         full_args: &[String],
     ) -> Option<u64> {
-        let args_refs: Vec<&str> = full_args.iter().map(|s| s.as_str()).collect();
-
         // T-ep7-02: 60s timeout — any failure below short-circuits to None via
         // the catch-all match at the bottom.
         let output = tokio::time::timeout(
             std::time::Duration::from_secs(60),
             async {
-                let mut cmd = self.build_p4_command(workspace, &args_refs);
+                let mut cmd = p4_command(&self.program, workspace, false);
+                let _manifest = append_sync_args(&mut cmd, full_args).map_err(|e| std::io::Error::other(e.to_string()))?;
                 // stdout piped + stderr null — we only parse the summary line.
                 cmd.stdout(Stdio::piped()).stderr(Stdio::null());
                 output_with_retry(&mut cmd).await
@@ -4040,6 +4335,17 @@ exit: 0
 
     // --- New tests for SyncOptions and arg-builder functions ---
 
+    #[test]
+    fn large_scope_manifest_is_exact_and_removed() {
+        let scope: Vec<String>=(0..1200).map(|i|format!("Game/Content/Item {i}.uasset@123")).collect();
+        let mut cmd=Command::new("p4");
+        let manifest=append_scoped_args(&mut cmd,&["sync".into()],&scope).unwrap().unwrap();
+        let path=manifest.0.clone();
+        let body=std::fs::read_to_string(&path).unwrap();
+        assert_eq!(body.lines().collect::<Vec<_>>(),scope.iter().map(String::as_str).collect::<Vec<_>>());
+        drop(manifest);
+        assert!(!path.exists());
+    }
     #[test]
     fn test_build_p4_sync_args_no_options() {
         let options = SyncOptions::default();
