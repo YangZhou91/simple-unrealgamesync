@@ -79,3 +79,22 @@ idempotent repeat. The dependency mock gate checks exact scope and recovery
 command ordering and incomplete recovery failure.
 
 **Opened files:** pre-release regression also detects missing local bytes in included pending edits/adds without reverting them. Pending deletion and move/delete are intentionally absent and are excluded from this check. Lost unshelved edits require user review; the base revision cannot restore unsubmitted content.
+
+### Git status and process failure regression
+
+The Git service no longer accepts cached revision counts when its fetch fails,
+or accepts missing/malformed revision-count output as a verified current
+workspace. The functional gate simulates a failed fetch followed by a
+successful status refresh, invalid revision-reference output, and synthetic
+process spawn/wait failures after the operation creates a stash. The
+process-failure fixtures verify restoration of the operation's stash when the
+pull process is confirmed stopped, and explicit failure if restoration fails.
+If the process state cannot be confirmed, preserve the stash and warn instead
+of attempting restoration while the process may still be writing.
+
+A separate functional test executes a disposable synthetic project generator
+after a successful mock Git pull; it exits nonzero and must emit a
+`genProject` failure rather than full success. This verifies the distinction
+between the Git checkout update and the complete update-and-generate workflow.
+It does not execute UnrealBuildTool. The 30-second helper timeout for stash,
+status, and restore operations is unchanged pending production diagnostics.

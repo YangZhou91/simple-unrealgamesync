@@ -1,7 +1,7 @@
 //! Real P4Executor and GitService with compile-time opt-in fake CLI dependency.
 #![cfg(feature="functional-test")]
 use serde_json::{Value,json};
-use simple_unrealgamesync_lib::{models::WorkspaceConfig,services::{p4_executor::{P4Executor,SyncOptions},git_service::GitService,process_manager::ProcessManager,operation_lock::OperationLock},utils::counting_channel::CountingChannel};
+use simple_unrealgamesync_lib::{models::WorkspaceConfig,services::{p4_executor::{P4Executor,SyncOptions},git_service::{GitService,TestPullProcessFault},process_manager::ProcessManager,operation_lock::OperationLock},utils::counting_channel::CountingChannel};
 use std::{fs,path::{Path,PathBuf},sync::{Arc,Mutex,atomic::AtomicU64},time::Duration};
 use tokio_util::sync::CancellationToken;
 fn program()->PathBuf{PathBuf::from(env!("CARGO_BIN_EXE_sugs-test-fake-cli"))}
@@ -185,6 +185,78 @@ fn pop(exit:i32)->Value{git(&["stash","pop"],"","",exit)}
  let a=Fixture::new("git");a.script(true,vec![git(&["rev-parse","--abbrev-ref","HEAD"],"main\n","",0),git(&["rev-parse","--short","HEAD"],"a1b2c3d\n","",0),git(&["remote"],"origin\n","",0),git(&["fetch","origin"],"","",0),git(&["rev-list","--left-right","--count","HEAD...origin/main"],"2\t3\n","",0),stash(),pull(0),pop(0)]);let(g,lock)=git_service();let status=g.status(&a.ws).await.unwrap();assert_eq!((status.branch.as_str(),status.ahead,status.behind),("main",2,3));let(ch,v)=events();g.pull(&a.ws,&ch).await.unwrap();assert!(has(&v,"syncCompleted"));assert!(!has(&v,"syncFailed"));assert!(lock.current().is_none());a.assert_calls(true,8);
 }
 async fn git_result(calls:Vec<Value>,success:bool,n:usize){let a=Fixture::new("gitcase");a.script(true,calls);let(g,lock)=git_service();let(ch,v)=events();assert_eq!(g.pull(&a.ws,&ch).await.is_ok(),success);assert_eq!(has(&v,"syncCompleted"),success);assert_eq!(has(&v,"syncFailed"),!success);assert!(lock.current().is_none());a.assert_calls(true,n);}
+#[tokio::test]
+async fn git_status_failed_fetch_is_not_current_and_recovers() {
+ let a=Fixture::new("git-fetch-offline");
+ let status=|| vec![git(&["rev-parse","--abbrev-ref","HEAD"],"main\n","",0),
+   git(&["rev-parse","--short","HEAD"],"a1b2c3d\n","",0),git(&["remote"],"origin\n","",0)];
+ let mut calls=status();
+ calls.push(git(&["fetch","origin"],"","fatal: synthetic remote unavailable",128));
+ calls.extend(status());
+ calls.push(git(&["fetch","origin"],"","",0));
+ calls.push(git(&["rev-list","--left-right","--count","HEAD...origin/main"],"0\t4\n","",0));
+ a.script(true,calls);
+ let(g,_)=git_service();
+ assert!(g.status(&a.ws).await.is_err(),"offline status was reported as current");
+ assert_eq!(g.status(&a.ws).await.unwrap().behind,4);
+ a.assert_calls(true,9);
+}
+#[tokio::test]
+async fn git_status_bad_revision_count_is_not_current() {
+ for call in [
+   git(&["rev-list","--left-right","--count","HEAD...origin/main"],"","fatal: unknown revision",128),
+   git(&["rev-list","--left-right","--count","HEAD...origin/main"],"garbage","",0)
+ ] {
+   let a=Fixture::new("git-count");
+   a.script(true,vec![git(&["rev-parse","--abbrev-ref","HEAD"],"main\n","",0),
+     git(&["rev-parse","--short","HEAD"],"a1b2c3d\n","",0),git(&["remote"],"origin\n","",0),
+     git(&["fetch","origin"],"","",0),call]);
+   let(g,_)=git_service();assert!(g.status(&a.ws).await.is_err());a.assert_calls(true,5);
+ }
+}
+#[tokio::test]
+async fn git_pull_process_failures_restore_stash_and_emit_failure() {
+ for (fault, calls) in [
+  (TestPullProcessFault::Spawn, vec![stash(),pop(0)]),
+  (TestPullProcessFault::Wait, vec![stash(),pull(0),pop(0)])
+ ] {
+   let a=Fixture::new("git-process");
+   let n=calls.len();a.script(true,calls);
+   let lock=Arc::new(OperationLock::new());
+   let g=GitService::with_test_program(Arc::new(ProcessManager::new()),lock.clone(),program())
+     .with_test_pull_process_fault(fault);
+   let(ch,v)=events();
+   assert!(g.pull(&a.ws,&ch).await.is_err());
+   assert!(has(&v,"syncFailed"));assert!(!has(&v,"syncCompleted"));
+   assert!(lock.current().is_none());a.assert_calls(true,n);
+ }
+}
+#[tokio::test]
+async fn git_failed_spawn_when_stash_recovery_fails_never_claims_success() {
+ let a=Fixture::new("git-process-recovery");a.script(true,vec![stash(),pop(1)]);
+ let lock=Arc::new(OperationLock::new());
+ let g=GitService::with_test_program(Arc::new(ProcessManager::new()),lock.clone(),program())
+   .with_test_pull_process_fault(TestPullProcessFault::Spawn);
+ let(ch,v)=events();let error=g.pull(&a.ws,&ch).await.unwrap_err().to_string();
+ assert!(error.contains("Local changes need recovery"));assert!(has(&v,"syncFailed"));
+ assert!(!has(&v,"syncCompleted"));assert!(lock.current().is_none());a.assert_calls(true,2);
+}
+#[tokio::test]
+async fn git_pull_can_succeed_while_generator_fails() {
+ let a=Fixture::new("git-gen-failure");
+ a.script(true,vec![git(&["stash","--include-untracked"],"No local changes to save\n","",0),pull(0)]);
+ let script=simple_unrealgamesync_lib::services::platform::project_script(&a.root);
+ #[cfg(target_os="windows")]
+ fs::write(&script,"@echo off\r\n>generation.marker echo ran\r\nexit /b 7\r\n").unwrap();
+ #[cfg(not(target_os="windows"))]
+ fs::write(&script,"#!/bin/sh\nprintf ran > generation.marker\nexit 7\n").unwrap();
+ let(g,lock)=git_service();
+ let(ch,v)=events();
+ assert!(g.pull(&a.ws,&ch).await.is_err());
+ assert!(a.dir(true).join("generation.marker").is_file(),"synthetic generator did not execute");
+ assert!(v.lock().unwrap().iter().any(|event|event["event"]=="syncFailed" && event["data"]["step"]=="genProject"));
+ assert!(!has(&v,"syncCompleted"));assert!(lock.current().is_none());a.assert_calls(true,2);
+}
 #[tokio::test]async fn git_failed_pull_restores(){git_result(vec![stash(),pull(1),pop(0)],false,3).await;}
 #[tokio::test]async fn git_stash_failure_no_pull(){git_result(vec![git(&["stash","--include-untracked"],"","fatal: fixture stash failure",1)],false,1).await;}
 #[tokio::test]async fn git_ambiguous_stash_no_pop(){git_result(vec![git(&["stash","--include-untracked"],"","",0)],false,1).await;}

@@ -2,53 +2,241 @@ name: Release
 
 on:
   push:
-    tags:
-      - "v*"
+    tags: ["v*"]
+    branches: ["release/v*"]
+  workflow_dispatch:
 
+# Do not let the build jobs publish; only the signed Windows draft and the
+# final publication job have explicit write access.
 permissions:
-  contents: write
+  contents: read
+  actions: read
+
+concurrency:
+  group: simpleugs-release
+  cancel-in-progress: false
 
 jobs:
-  release:
-    runs-on: windows-latest
-
+  prepare:
+    runs-on: ubuntu-latest
+    outputs:
+      tag: ${{ steps.release.outputs.tag }}
+      version: ${{ steps.release.outputs.version }}
     steps:
       - uses: actions/checkout@v4
         with:
-          fetch-depth: 0   # full history for git-changelog vite plugin
+          fetch-depth: 0
+      - name: Validate source, version and unpublished release
+        id: release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          version=$(node -p "require('./package.json').version")
+          tag="v$version"
+          test "$GITHUB_REF" = "refs/tags/$tag" || test "$GITHUB_REF" = "refs/heads/release/$tag"
+          test "$(node -p "require('./src-tauri/tauri.conf.json').version")" = "$version"
+          test "$(sed -n 's/^version = "\([^"]*\)"$/\1/p' src-tauri/Cargo.toml | head -1)" = "$version"
+          test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
+          git fetch origin main
+          test "$(git rev-parse origin/main)" = "$GITHUB_SHA"
+          # Refuse publication before the exact merged commit passes both gates.
+          for workflow in functional-ci.yml p4-scratch-recovery.yml; do
+            gh api "repos/$GITHUB_REPOSITORY/actions/workflows/$workflow/runs?head_sha=$GITHUB_SHA&event=push&per_page=20" |
+              jq -e --arg sha "$GITHUB_SHA" '.workflow_runs | any(.head_sha == $sha and .status == "completed" and .conclusion == "success")' >/dev/null
+          done
+          # A previous successful public release is immutable. A draft from
+          # a failed attempt is reusable only for the same exact source.
+          releases=$(gh api --paginate "repos/$GITHUB_REPOSITORY/releases?per_page=100")
+          record=$(printf '%s' "$releases" | jq -s -c --arg tag "$tag" '[.[][] | select(.tag_name == $tag)]')
+          test "$(jq 'length' <<<"$record")" -le 1
+          if [ "$(jq 'length' <<<"$record")" = 1 ]; then
+            test "$(jq -r '.[0].draft' <<<"$record")" = true
+            test "$(jq -r '.[0].target_commitish' <<<"$record")" = "$GITHUB_SHA"
+          fi
+          if git show-ref --verify --quiet "refs/tags/$tag"; then
+            test "$(git rev-list -n 1 "$tag")" = "$GITHUB_SHA"
+          fi
+          echo "tag=$tag" >> "$GITHUB_OUTPUT"
+          echo "version=$version" >> "$GITHUB_OUTPUT"
 
-      - name: Set up Node.js
-        uses: actions/setup-node@v4
+  windows:
+    needs: prepare
+    runs-on: windows-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - uses: actions/setup-node@v4
         with:
           node-version: 22
-
-      - name: Set up Rust
-        uses: dtolnay/rust-toolchain@stable
-
-      - name: Rust cache
-        uses: swatinem/rust-cache@v2
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: swatinem/rust-cache@v2
         with:
           workspaces: "./src-tauri -> target"
-
-      - name: Install Node deps
-        run: npm ci
-
-      - name: Public privacy preflight
-        run: npm run check:privacy
-
-      - name: Build Tauri app
+      - run: npm ci
+      - run: npm run check:privacy
+      - name: Build signed Windows installers and updater in an unpublished draft
         uses: tauri-apps/tauri-action@v0
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
           TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
         with:
-          tagName: ${{ github.ref_name }}
-          releaseName: "Simple UnrealGameSync ${{ github.ref_name }}"
+          tagName: ${{ needs.prepare.outputs.tag }}
+          releaseCommitish: ${{ github.sha }}
+          releaseName: "Simple UnrealGameSync ${{ needs.prepare.outputs.tag }}"
           releaseBody: |
             ## Changes
-            See the [changelog](https://github.com/${{ github.repository }}/commits/${{ github.ref_name }}) for details.
-          releaseDraft: false
+            Windows and Debian support; functional regression tests for native P4 and Git commands; recovery of accidentally deleted tracked workspace files at the synced revision.
+            Local pending edits are protected; missing unshelved files require review.
+            Debian amd64 packages use manual updates. Windows retains its signed updater.
+            [Source](https://github.com/${{ github.repository }}/commit/${{ github.sha }})
+          releaseDraft: true
           prerelease: false
-          # Emit latest.json for tauri-plugin-updater endpoint
           updaterJsonPreferNsis: false
+      - name: Verify the exact installer bytes and run an isolated NSIS install
+        shell: pwsh
+        env:
+          EXPECTED_VERSION: ${{ needs.prepare.outputs.version }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $msi = @(Get-ChildItem src-tauri/target/release/bundle/msi -Filter *.msi)
+          $nsis = @(Get-ChildItem src-tauri/target/release/bundle/nsis -Filter *.exe)
+          if ($msi.Count -ne 1 -or $nsis.Count -ne 1) { throw 'Expected just one MSI and NSIS package' }
+          foreach ($package in @($msi[0], $nsis[0])) {
+            if (!(Test-Path "$($package.FullName).sig")) { throw 'Missing updater signature' }
+          }
+          $dest = Join-Path $env:RUNNER_TEMP 'sugs-release-install'
+          $p = Start-Process -FilePath $nsis[0].FullName -ArgumentList @('/S', '/NS', "/D=$dest") -Wait -PassThru
+          if ($p.ExitCode -ne 0) { throw "NSIS install failed: $($p.ExitCode)" }
+          $app = Get-ChildItem $dest -Filter 'simple-unrealgamesync.exe' -Recurse | Select-Object -First 1
+          if (!$app) { throw 'Installed app executable absent' }
+          if ($app.VersionInfo.ProductVersion -notlike "$env:EXPECTED_VERSION*") { throw "Unexpected installed version: $($app.VersionInfo.ProductVersion)" }
+          $proc = Start-Process $app.FullName -PassThru
+          try {
+            Start-Sleep -Seconds 12
+            if ($proc.HasExited) { throw "Installed application exited: $($proc.ExitCode)" }
+          } finally {
+            if (!$proc.HasExited) { Stop-Process -Id $proc.Id -Force }
+          }
+          $records = foreach ($package in @($msi[0], $nsis[0])) {
+            [pscustomobject]@{ name=$package.Name; sha256=(Get-FileHash $package.FullName -Algorithm SHA256).Hash.ToLowerInvariant(); signature=(Get-Content "$($package.FullName).sig" -Raw).Trim() }
+          }
+          $records | ConvertTo-Json -Depth 4 | Set-Content -Encoding utf8 windows-release-evidence.json
+      - uses: actions/upload-artifact@v4
+        with:
+          name: windows-release-evidence
+          path: windows-release-evidence.json
+          if-no-files-found: error
+
+  debian:
+    needs: prepare
+    runs-on: ubuntu-latest
+    container: debian:13
+    steps:
+      - run: |
+          apt-get update
+          apt-get install -y --no-install-recommends ca-certificates curl git build-essential pkg-config libssl-dev libwebkit2gtk-4.1-dev libayatana-appindicator3-dev librsvg2-dev patchelf xvfb xauth x11-utils xdotool imagemagick tesseract-ocr tesseract-ocr-eng fonts-dejavu-core fonts-liberation fonts-noto-cjk dbus-x11 openbox libgl1-mesa-dri
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - name: Configure Git for verified checkout
+        run: |
+          test -n "$GITHUB_WORKSPACE"
+          test "$(pwd -P)" = "$(realpath "$GITHUB_WORKSPACE")"
+          test -d "$GITHUB_WORKSPACE/.git"
+          git config --global --add safe.directory "$GITHUB_WORKSPACE"
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: swatinem/rust-cache@v2
+        with:
+          workspaces: "./src-tauri -> target"
+      - run: npm ci
+      - run: npm run tauri -- build --ci --no-sign --bundles deb
+      - name: Test the actual release Debian install and native desktop
+        env:
+          EXPECTED_VERSION: ${{ needs.prepare.outputs.version }}
+        run: bash scripts/ci/debian-release-smoke.sh
+      - uses: actions/upload-artifact@v4
+        with:
+          name: debian-release-package
+          path: |
+            src-tauri/target/release/bundle/deb/*.deb
+            /tmp/simpleugs-desktop-evidence/package.sha256
+          if-no-files-found: error
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: debian-release-desktop-evidence
+          path: /tmp/simpleugs-desktop-evidence/
+          if-no-files-found: ignore
+
+  publish:
+    needs: [prepare, windows, debian]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    env:
+      GH_TOKEN: ${{ github.token }}
+      TAG: ${{ needs.prepare.outputs.tag }}
+      VERSION: ${{ needs.prepare.outputs.version }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: actions/download-artifact@v4
+        with:
+          name: windows-release-evidence
+          path: windows-evidence
+      - uses: actions/download-artifact@v4
+        with:
+          name: debian-release-package
+          path: debian-evidence
+      - name: Verify draft, signature manifest and tested package hashes
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
+          test "$(gh release view "$TAG" --json isDraft --jq .isDraft)" = true
+          test "$(gh release view "$TAG" --json targetCommitish --jq .targetCommitish)" = "$GITHUB_SHA"
+          mkdir -p draft-assets
+          gh release download "$TAG" --dir draft-assets
+          python3 - <<'PY'
+          import hashlib, json, os, pathlib, urllib.parse
+          def digest(p): return hashlib.sha256(p.read_bytes()).hexdigest()
+          candidates = [p for p in pathlib.Path("draft-assets").iterdir() if p.is_file()]
+          manifest = json.loads(pathlib.Path("draft-assets/latest.json").read_text())
+          expected = json.loads(pathlib.Path("windows-evidence/windows-release-evidence.json").read_text(encoding="utf-8-sig"))
+          assert manifest["version"] == os.environ["VERSION"]
+          assert len(expected) == 2
+          for rec in expected:
+              assert any(digest(p) == rec["sha256"] for p in candidates), rec["name"]
+          assert "windows-x86_64" in manifest["platforms"]
+          for platform, entry in manifest["platforms"].items():
+              assert platform.startswith("windows"), platform
+              name = urllib.parse.unquote(urllib.parse.urlparse(entry["url"]).path.rsplit("/", 1)[-1])
+              package = pathlib.Path("draft-assets") / name
+              assert package.is_file()
+              assert any(digest(package) == r["sha256"] and entry["signature"].strip() == r["signature"] for r in expected)
+          deb, = pathlib.Path("debian-evidence").rglob("*.deb")
+          checksum, = pathlib.Path("debian-evidence").rglob("package.sha256")
+          assert digest(deb) == checksum.read_text().split()[0]
+          print(f"Verified tested Debian package: {deb}")
+          PY
+          deb=$(find debian-evidence -type f -name '*.deb')
+          test -f "$deb"
+          gh release upload "$TAG" "$deb" --clobber
+          # Download the staged asset again and verify published bytes are identical.
+          mkdir -p verify-deb
+          gh release download "$TAG" --pattern '*.deb' --dir verify-deb
+          test "$(sha256sum "$deb" | cut -d' ' -f1)" = "$(sha256sum verify-deb/*.deb | cut -d' ' -f1)"
+          (cd draft-assets; sha256sum -- *.exe *.msi latest.json; cd ../verify-deb; sha256sum -- *.deb) > SHA256SUMS.txt
+          gh release upload "$TAG" SHA256SUMS.txt --clobber
+          # Only publish the tested, exact draft; never overwrite a public release.
+          gh release edit "$TAG" --draft=false --latest
+          gh release view "$TAG" --json tagName,isDraft,isPrerelease,targetCommitish,assets,url

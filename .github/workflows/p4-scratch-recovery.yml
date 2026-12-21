@@ -2,7 +2,9 @@ name: Disposable P4 recovery integration
 on:
   workflow_dispatch:
   push:
-    branches: ["fix/p4-missing-file-recovery"]
+    branches: ["main", "fix/p4-missing-file-recovery"]
+  pull_request:
+    branches: ["main"]
 permissions:
   contents: read
 jobs:
