@@ -52,7 +52,16 @@ impl std::fmt::Debug for GitStatusInfo {
     }
 }
 
+#[cfg(feature = "functional-test")]
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum TestPullProcessFault {
+    Spawn,
+    Wait,
+}
+
 pub struct GitService {
+    #[cfg(feature = "functional-test")]
+    pull_process_fault: Option<TestPullProcessFault>,
     program: std::path::PathBuf,
     process_manager: Arc<ProcessManager>,
     lock: Arc<OperationLock>,
@@ -61,6 +70,8 @@ pub struct GitService {
 impl GitService {
     pub fn new(process_manager: Arc<ProcessManager>, lock: Arc<OperationLock>) -> Self {
         Self {
+            #[cfg(feature = "functional-test")]
+            pull_process_fault: None,
             program: std::path::PathBuf::from("git"),
             process_manager,
             lock,
@@ -70,6 +81,12 @@ impl GitService {
     #[cfg(feature="functional-test")]
     pub fn with_test_program(process_manager:Arc<ProcessManager>,lock:Arc<OperationLock>,program:std::path::PathBuf)->Self {
         assert!(program.is_absolute());Self{program,..Self::new(process_manager,lock)}
+    }
+
+    #[cfg(feature = "functional-test")]
+    pub fn with_test_pull_process_fault(mut self, fault: TestPullProcessFault) -> Self {
+        self.pull_process_fault = Some(fault);
+        self
     }
 
     pub async fn pull(
@@ -154,15 +171,29 @@ impl GitService {
             description: "Preparing download…".to_string(),
             sub_step: Some("preNetwork".to_string()),
         });
-        let mut child = background_command(&self.program)
-            .args(git_pull_args())
+        let mut command = background_command(&self.program);
+        command.args(git_pull_args())
             .env("LC_ALL","C").env("LANG","C")
             .current_dir(&ue_path)
             .stdin(std::process::Stdio::null())
             .stdout(std::process::Stdio::piped())
             .stderr(std::process::Stdio::piped())
-            .spawn()
-            .map_err(AppError::ProcessSpawn)?;
+            .kill_on_drop(true);
+        #[cfg(feature = "functional-test")]
+        let spawned = if self.pull_process_fault == Some(TestPullProcessFault::Spawn) {
+            Err(std::io::Error::other("synthetic pull spawn failure"))
+        } else {
+            command.spawn()
+        };
+        #[cfg(not(feature = "functional-test"))]
+        let spawned = command.spawn();
+        let mut child = match spawned {
+            Ok(child) => child,
+            Err(error) => {
+                return Err(self.pull_process_error(&ue_path, channel, had_stash, true,
+                    format!("git pull could not start: {error}")).await);
+            }
+        };
 
         // Track PID + capture spawn_start for the process.exited/cancelled
         // elapsed values (git_service's wait is a plain child.wait() + post-hoc
@@ -334,13 +365,40 @@ impl GitService {
         });
 
         // Wait for completion
-        let status = child.wait().await.map_err(AppError::ProcessSpawn)?;
-        self.process_manager.clear_tracked().await;
+        let waited = child.wait().await;
+        #[cfg(feature = "functional-test")]
+        let waited = if self.pull_process_fault == Some(TestPullProcessFault::Wait) {
+            Err(std::io::Error::other("synthetic pull wait failure"))
+        } else {
+            waited
+        };
 
         // Abort reader tasks — git hooks or credential helpers may spawn
         // child processes that inherit the pipe handles.
         stdout_task.abort();
         stderr_task.abort();
+
+        let status = match waited {
+            Ok(status) => status,
+            Err(error) => {
+                // Only restore our stash after confirming the pull process is gone.
+                // If its state is uncertain, keep the stash for manual recovery.
+                let stopped = match child.try_wait() {
+                    Ok(Some(_)) => true,
+                    _ => {
+                        let terminated = self.process_manager.kill_all_tracked().await.is_ok();
+                        let reaped = matches!(
+                            tokio::time::timeout(std::time::Duration::from_secs(5), child.wait()).await,
+                            Ok(Ok(_))
+                        );
+                        terminated && reaped
+                    }
+                };
+                return Err(self.pull_process_error(&ue_path, channel, had_stash, stopped,
+                    format!("git pull process wait failed: {error}")).await);
+            }
+        };
+        self.process_manager.clear_tracked().await;
 
         // INSTR-09 / D-09: process.exited — emits on BOTH success and the
         // post-hoc cancel branch (git_service does wait-then-check, not a
@@ -444,6 +502,28 @@ impl GitService {
         Ok(())
     }
 
+    /// Process startup/wait failures must not bypass restoration or terminal IPC.
+    async fn pull_process_error(
+        &self, ue_path: &Path, channel: &CountingChannel, had_stash: bool,
+        stopped: bool, mut message: String,
+    ) -> AppError {
+        self.process_manager.clear_tracked().await;
+        if !stopped {
+            message.push_str(". Pull process state is uncertain; do not retry until it has stopped.");
+            if had_stash {
+                message.push_str(" Local changes remain stashed; review git status and stash list.");
+            }
+        } else if had_stash {
+            if let Err(error) = restore_stash(&self.program, ue_path, channel).await {
+                message.push_str(&format!(". Local changes need recovery: {error}. Review git status and stash list."));
+            }
+        }
+        let error = AppError::Process(message);
+        let _ = channel.send(SyncEvent::StepCompleted { step: "gitPull".into(), success: false });
+        let _ = channel.send(SyncEvent::SyncFailed { step: "gitPull".into(), error: error.to_string() });
+        error
+    }
+
     pub async fn status(&self, workspace: &WorkspaceConfig) -> Result<GitStatusInfo, AppError> {
         let ue_path = Path::new(&workspace.root_path).join("UnrealEngine");
 
@@ -459,71 +539,25 @@ impl GitService {
             });
         }
 
-        // Get branch name: git rev-parse --abbrev-ref HEAD
-        let branch_output = run_git(&self.program, &ue_path, &["rev-parse", "--abbrev-ref", "HEAD"]).await;
-        let branch = match branch_output {
-            Ok(output) => String::from_utf8_lossy(&output.stdout).trim().to_string(),
-            Err(_) => String::new(),
-        };
-
-        // quick-260724-tgj (D-02): detached detection reuses the existing branch
-        // output — `git rev-parse --abbrev-ref HEAD` returns the literal "HEAD"
-        // when HEAD is detached, so NO extra git process is needed.
-        // The raw "HEAD" value is KEPT in the `branch` field intentionally; the
-        // frontend relabels it to "(detached)" for display. Do NOT relabel here.
+        // A failed command is not confirmation that the workspace is current.
+        let branch = status_output(&self.program, &ue_path, &["rev-parse", "--abbrev-ref", "HEAD"]).await?;
         let is_detached = branch == "HEAD";
-
-        // quick-260724-tgj: current commit short hash. One extra run_git spawn
-        // (30s timeout already enforced by run_git). On failure → empty string,
-        // same fallback `branch` uses on Err.
-        let short_hash_output = run_git(&self.program, &ue_path, &["rev-parse", "--short", "HEAD"]).await;
-        let short_hash = match short_hash_output {
-            Ok(o) => String::from_utf8_lossy(&o.stdout).trim().to_string(),
-            Err(_) => String::new(),
-        };
-
-        // Get remote name: git remote (needed for ahead/behind calculation)
-        let remote_output = run_git(&self.program, &ue_path, &["remote"]).await;
-        // Take first remote (usually "origin")
-        let remote = match remote_output {
-            Ok(output) => String::from_utf8_lossy(&output.stdout)
-                .lines()
-                .next()
-                .unwrap_or("")
-                .trim()
-                .to_string(),
-            Err(_) => String::new(),
-        };
-
-        // Fetch latest refs from remote so ahead/behind is accurate.
-        // Without this, the locally cached remote tracking branch is stale
-        // and behind will always show 0 even when the remote has new commits.
-        if !remote.is_empty() {
-            let _ = run_git(&self.program, &ue_path, &["fetch", &remote]).await;
+        let short_hash = status_output(&self.program, &ue_path, &["rev-parse", "--short", "HEAD"]).await?;
+        if branch.is_empty() || short_hash.is_empty() {
+            return Err(AppError::Process("Git status could not verify HEAD".into()));
         }
 
-        // Get ahead/behind: git rev-list --left-right --count HEAD...{remote}/{branch}
-        // Uses explicit remote/branch instead of @{upstream} which requires tracking config
-        let (ahead, behind) = if !remote.is_empty() && !branch.is_empty() {
-            let upstream = format!("{}/{}", remote, branch);
-            let ab_output = run_git(
-                &self.program,
-                &ue_path,
-                &[
-                    "rev-list",
-                    "--left-right",
-                    "--count",
-                    &format!("HEAD...{}", upstream),
-                ],
-            )
-            .await;
-            match ab_output {
-                Ok(output) if output.status.success() => {
-                    let text = String::from_utf8_lossy(&output.stdout).trim().to_string();
-                    parse_ahead_behind(&text)
-                }
-                _ => (0, 0),
-            }
+        // Keep the existing first-remote policy. Fetch must actually succeed
+        // before the locally cached tracking ref can support an up-to-date status.
+        let remote_output = status_output(&self.program, &ue_path, &["remote"]).await?;
+        let remote = remote_output.lines().next().unwrap_or("").trim().to_string();
+        let (ahead, behind) = if !remote.is_empty() && !is_detached {
+            status_output(&self.program, &ue_path, &["fetch", &remote]).await?;
+            let upstream = format!("HEAD...{}/{}", remote, branch);
+            let ab_output = status_output(&self.program, &ue_path,
+                &["rev-list", "--left-right", "--count", &upstream]).await?;
+            parse_ahead_behind(&ab_output).ok_or_else(||
+                AppError::Process("Git status could not verify revision counts".into()))?
         } else {
             (0, 0)
         };
@@ -757,15 +791,23 @@ impl GitService {
 }
 
 /// Parse "N\tM" format from git rev-list --left-right --count
-fn parse_ahead_behind(text: &str) -> (u32, u32) {
-    let parts: Vec<&str> = text.split_whitespace().collect();
-    if parts.len() == 2 {
-        let ahead = parts[0].parse::<u32>().unwrap_or(0);
-        let behind = parts[1].parse::<u32>().unwrap_or(0);
-        (ahead, behind)
-    } else {
-        (0, 0)
+fn parse_ahead_behind(text: &str) -> Option<(u32, u32)> {
+    let mut fields = text.split_whitespace();
+    let ahead = fields.next()?.parse::<u32>().ok()?;
+    let behind = fields.next()?.parse::<u32>().ok()?;
+    if fields.next().is_some() { return None; }
+    Some((ahead, behind))
+}
+
+async fn status_output(program: &Path, dir: &Path, args: &[&str]) -> Result<String, AppError> {
+    let output = run_git(program, dir, args).await?;
+    if !output.status.success() {
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        let safe = crate::utils::redact::redact(stderr.trim());
+        return Err(AppError::Process(format!("Git status could not verify {} (exit {:?}): {}",
+            args.first().unwrap_or(&"command"), output.status.code(), safe)));
     }
+    Ok(String::from_utf8_lossy(&output.stdout).trim().to_owned())
 }
 
 /// Phase 15 (GPULL-24): which git transfer phase a parsed progress line
