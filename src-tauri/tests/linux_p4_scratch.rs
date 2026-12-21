@@ -32,6 +32,37 @@ async fn native_p4_executor_sync_rollback_audit_cancel(){
  assert_eq!(contents("Game/Config/Foo.ini"),"UPPER");assert_eq!(contents("Game/Config/foo.ini"),"lower2");assert_eq!(contents("Game/Source/Hello World.cpp"),"version2");assert!(!broot.join("Game/Config/foo.ini").exists());
  opts.target_cl=Some("1".into());e.sync(&a,&ch,CancellationToken::new(),&opts,Arc::new(AtomicU64::new(2)),None,None,None).await.unwrap();
  assert_eq!(contents("Game/Config/foo.ini"),"lower");assert_eq!(contents("Game/Source/Hello World.cpp"),"version1");
+ // Reproduce manual disk cleanup with have list already pinned to CL 1.
+ // A whole included directory and a direct file are absent. An excluded
+ // file stays absent, and an existing local modification is not hydrated.
+ std::fs::remove_file(aroot.join("Game/Source/Hello World.cpp")).unwrap();
+ std::fs::remove_dir(aroot.join("Game/Source")).unwrap();
+ std::fs::remove_file(aroot.join("Game/Game.uproject")).unwrap();
+ std::fs::remove_file(aroot.join("Game/Config/Foo.ini")).unwrap();
+ let p4=root.parent().unwrap().join("p4");
+ let cmd=std::process::Command::new(&p4).current_dir(aroot).args(["-s","sync","-n","Game/Source/...@1"]).output().unwrap();
+ assert!(cmd.status.success());
+ assert!(String::from_utf8_lossy(&cmd.stdout).contains("up-to-date"));
+ // Open local edit at the same revision; recovery must preserve both contents
+ // and the pending open record.
+ assert!(std::process::Command::new(&p4).current_dir(aroot).args(["-s","edit","Game/Config/foo.ini"]).output().unwrap().status.success());
+ std::fs::write(aroot.join("Game/Config/foo.ini"),"RECOVERY_OPEN_MARKER").unwrap();
+ std::fs::write(aroot.join("Game/Config/untracked.txt"),"UNTRACKED_MARKER").unwrap();
+ let (restored,_)=e.sync(&a,&ch,CancellationToken::new(),&opts,Arc::new(AtomicU64::new(0)),None,None,None).await.unwrap();
+ assert_eq!(restored,2);
+ assert_eq!(contents("Game/Source/Hello World.cpp"),"version1");
+ assert_eq!(contents("Game/Game.uproject"),"{}");
+ assert!(!aroot.join("Game/Config/Foo.ini").exists());
+ assert_eq!(contents("Game/Config/foo.ini"),"RECOVERY_OPEN_MARKER");
+ assert_eq!(contents("Game/Config/untracked.txt"),"UNTRACKED_MARKER");
+ let opened=std::process::Command::new(&p4).current_dir(aroot).args(["-s","opened","Game/Config/foo.ini"]).output().unwrap();
+ assert!(String::from_utf8_lossy(&opened.stdout).contains("#1 - edit"));
+ let (no_op,_)=e.sync(&a,&ch,CancellationToken::new(),&opts,Arc::new(AtomicU64::new(0)),None,None,None).await.unwrap();
+ assert_eq!(no_op,0);
+ // Restore only synthetic fixture state for the existing audit regression.
+ assert!(std::process::Command::new(&p4).current_dir(aroot).args(["-s","revert","Game/Config/foo.ini"]).output().unwrap().status.success());
+ std::fs::remove_file(aroot.join("Game/Config/untracked.txt")).unwrap();
+ assert!(std::process::Command::new(&p4).current_dir(aroot).args(["-s","clean","-d","Game/Config/Foo.ini"]).output().unwrap().status.success());
  let report=e.audit_workspace(&a,CancellationToken::new()).await.unwrap();assert!(report.categories.iter().all(|i|i.count==0));
  opts.target_cl=Some("2".into());e.sync(&a,&ch,CancellationToken::new(),&opts,Arc::new(AtomicU64::new(2)),None,None,None).await.unwrap();
  let p4=root.parent().unwrap().join("p4");assert!(std::process::Command::new(&p4).current_dir(aroot).args(["-s","edit","Game/Config/foo.ini"]).output().unwrap().status.success());
