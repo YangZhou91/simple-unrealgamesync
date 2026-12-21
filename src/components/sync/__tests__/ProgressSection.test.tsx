@@ -530,3 +530,11 @@ describe("ProgressSection indeterminate detail (liveness line)", () => {
     ).toBeDefined();
   });
 });
+
+describe("active estimated P4 progress", () => {
+  it("labels disk writes as an estimate and reserves completion for terminal state", () => {
+    renderWithI18n(<ProgressSection current={10} total={10} currentFile="example" bytesDone={1000} bytesTotal={1000} />);
+    expect(screen.getByText(/Estimated disk writes/)).toBeDefined();
+    expect(indicatorEl().style.width).toBe("99%");
+  });
+});

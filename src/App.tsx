@@ -375,6 +375,7 @@ function App() {
           <Sidebar
             workspaces={workspaces.workspaces}
             selectedId={workspaces.selectedId}
+            p4CheckState={!workspaces.selectedId ? "unknown" : behind.behindLoading ? "checking" : behind.behindFailed ? "failed" : behind.behindInfo ? "ready" : "unknown"}
             currentCl={workspaces.currentCl}
             isBusy={isOperationRunning}
             onSelect={workspaces.selectWorkspace}
@@ -437,6 +438,7 @@ function App() {
             gitBranchLoading={gitBranchLoading}
             behindInfo={behind.behindInfo}
             behindLoading={behind.behindLoading}
+            behindFailed={behind.behindFailed}
             stream={streamInfo}
             p4Client={workspaces.selectedWorkspace?.p4Client ?? null}
             currentCl={workspaces.currentCl}
@@ -473,6 +475,7 @@ function App() {
         }}
         workspace={workspaces.selectedWorkspace}
         onSave={workspaces.updateSettings}
+        updaterSupported={updater.info.state !== "unsupported"}
       />
       <RollbackDialog
         open={isRollbackDialogOpen}

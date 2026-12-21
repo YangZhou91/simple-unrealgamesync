@@ -26,9 +26,9 @@ fn validate_workspace_root(root_path: &str, project_dir: &str) -> Result<(), Str
         ));
     }
 
-    if !root.join("UnrealEngine/GenerateProjectFiles.bat").is_file() {
+    if !crate::services::platform::project_script(root).is_file() {
         return Err(
-            "Workspace root must contain UnrealEngine/GenerateProjectFiles.bat".to_string(),
+            format!("Workspace root must contain UnrealEngine/{}", crate::services::platform::PROJECT_SCRIPT_NAME),
         );
     }
 
@@ -252,7 +252,7 @@ mod tests {
         fs::create_dir_all(tmp_dir.join("MyGame")).unwrap();
         fs::create_dir_all(tmp_dir.join("UnrealEngine")).unwrap();
         fs::write(
-            tmp_dir.join("UnrealEngine/GenerateProjectFiles.bat"),
+            crate::services::platform::project_script(&tmp_dir),
             "@echo off\r\n",
         )
         .unwrap();
@@ -270,7 +270,7 @@ mod tests {
         fs::create_dir_all(tmp_dir.join("MyGame")).unwrap();
         fs::create_dir_all(tmp_dir.join("UnrealEngine")).unwrap();
         fs::write(
-            tmp_dir.join("UnrealEngine/GenerateProjectFiles.bat"),
+            crate::services::platform::project_script(&tmp_dir),
             "@echo off\r\n",
         )
         .unwrap();

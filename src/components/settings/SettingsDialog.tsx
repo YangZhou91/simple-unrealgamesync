@@ -26,6 +26,7 @@ interface SettingsDialogProps {
   open: boolean;
   onOpenChange: (open: boolean) => void;
   workspace: WorkspaceConfig | null;
+  updaterSupported?: boolean;
   onSave: (
     id: string,
     parallelThreads: number,
@@ -71,6 +72,7 @@ export function SettingsDialog({
   onOpenChange,
   workspace,
   onSave,
+  updaterSupported = true,
 }: SettingsDialogProps) {
   const [threadCount, setThreadCount] = useState(
     () => workspace?.parallelThreads ?? 4,
@@ -324,7 +326,7 @@ export function SettingsDialog({
   // next auto-check reads settings fresh and a stale in-memory toggle would
   // otherwise leak through. Carries the proxySaving guard.
   const handleProxyToggle = async (next: boolean) => {
-    if (proxySaving) return;
+    if (!updaterSupported || proxySaving) return;
     if (proxyUrlHasCredentials(proxyUrl)) {
       setProxyTestStatus(null);
       setProxyStatus({ kind: "credentials" });
@@ -349,7 +351,7 @@ export function SettingsDialog({
   // back to DEFAULT in state AND in what we persist (never store an empty
   // URL — saveUpdaterSettings enforces this too, defense in depth).
   const handleSaveProxyUrl = async () => {
-    if (proxySaving) return;
+    if (!updaterSupported || proxySaving) return;
     if (proxyUrlHasCredentials(proxyUrl)) {
       setProxyTestStatus(null);
       setProxyStatus({ kind: "credentials" });
@@ -378,7 +380,7 @@ export function SettingsDialog({
   // applied at the Rust reqwest layer (the only test that actually proves
   // the GFW-proxy reachability). Connectivity-only; NEVER installs.
   const handleTestProxy = async () => {
-    if (proxyTesting || proxySaving || !proxyEnabled || !proxyLoaded) return;
+    if (!updaterSupported || proxyTesting || proxySaving || !proxyEnabled || !proxyLoaded) return;
     // Mirror handleSaveProxyUrl's fallback so an empty field still tests the
     // default — never test an empty string.
     const url = proxyUrl.trim() || DEFAULT_UPDATER_PROXY_URL;
@@ -576,14 +578,14 @@ export function SettingsDialog({
               </span>
             </div>
             <p className="text-note text-muted">
-              {t("settings.network.description")}
+              {t(updaterSupported ? "settings.network.description" : "settings.network.manualUpdate")}
             </p>
             <label className="flex min-h-8 items-center gap-2 text-note pt-1 cursor-pointer select-none [@media(pointer:coarse)]:min-h-11">
               <input
                 type="checkbox"
                 checked={proxyEnabled}
                 onChange={(e) => handleProxyToggle(e.target.checked)}
-                disabled={proxySaving || !proxyLoaded}
+                disabled={!updaterSupported || proxySaving || !proxyLoaded}
                 className="h-4 w-4 rounded border-border bg-well accent-primary cursor-pointer"
                 aria-label={t("settings.network.enable")}
               />
@@ -604,7 +606,7 @@ export function SettingsDialog({
                 setProxyUrl(trimmed.length > 0 ? trimmed : DEFAULT_UPDATER_PROXY_URL);
               }}
               placeholder={DEFAULT_UPDATER_PROXY_URL}
-              disabled={!proxyEnabled || proxySaving || !proxyLoaded}
+              disabled={!updaterSupported || !proxyEnabled || proxySaving || !proxyLoaded}
               className="bg-well border-border font-mono text-note [overflow-wrap:anywhere]"
               aria-label={t("settings.network.urlAria")}
             />
@@ -613,7 +615,7 @@ export function SettingsDialog({
                 variant="outline"
                 size="sm"
                 onClick={handleSaveProxyUrl}
-                disabled={proxySaving || !proxyEnabled || !proxyLoaded}
+                disabled={!updaterSupported || proxySaving || !proxyEnabled || !proxyLoaded}
                 className="[@media(pointer:coarse)]:h-11 [@media(pointer:coarse)]:min-h-11"
               >
                 {t("settings.network.saveUrl")}
@@ -629,6 +631,7 @@ export function SettingsDialog({
                 size="sm"
                 onClick={handleTestProxy}
                 disabled={
+                  !updaterSupported ||
                   proxyTesting ||
                   proxySaving ||
                   !proxyEnabled ||

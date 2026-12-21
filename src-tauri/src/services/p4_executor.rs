@@ -8,7 +8,7 @@ use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::path::Path;
 use std::process::Stdio;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
 use tauri_plugin_log::log::{debug, info, warn};
 use tokio::io::{AsyncBufReadExt, BufReader};
@@ -16,18 +16,7 @@ use tokio::process::Command;
 use tokio::sync::Mutex;
 use tokio_util::sync::CancellationToken;
 
-/// Windows CREATE_NO_WINDOW flag to prevent console window popup.
-#[cfg(target_os = "windows")]
-const CREATE_NO_WINDOW: u32 = 0x08000000;
-
-/// Apply Windows-specific flags to hide console windows.
-#[cfg(target_os = "windows")]
-fn command_no_window(cmd: &mut Command) {
-    cmd.creation_flags(CREATE_NO_WINDOW);
-}
-
-#[cfg(not(target_os = "windows"))]
-fn command_no_window(_cmd: &mut Command) {}
+use crate::services::platform::{configure_background as command_no_window, cancel_child};
 
 /// Windows ERROR_SHARING_VIOLATION (os error 32).
 /// Occurs when antivirus, search indexer, or another process momentarily locks
@@ -42,7 +31,7 @@ const SPAWN_RETRY_DELAY: std::time::Duration = std::time::Duration::from_millis(
 
 /// Check if an io::Error is a Windows sharing violation (os error 32).
 fn is_sharing_violation(e: &std::io::Error) -> bool {
-    e.raw_os_error() == Some(ERROR_SHARING_VIOLATION)
+    cfg!(windows) && e.raw_os_error() == Some(ERROR_SHARING_VIOLATION)
 }
 
 /// Execute a `.output()` call on a Command with retry logic for transient
@@ -182,125 +171,12 @@ pub fn check_exclusion_paths_exist(
         .collect()
 }
 
-pub fn resolve_non_excluded_paths(
-    root_path: &str,
-    project_dir: &str,
-    exclusions: &[String],
-    workspace_root_scope: bool,
-) -> Vec<String> {
-    if exclusions.is_empty() && !workspace_root_scope {
-        return vec!["//...".to_string()];
-    }
-
-    // Project dir may be at root/<project>/ or root/UnrealEngine/<project>/ depending on client view
-    let root = Path::new(root_path);
-    let project_candidates = [
-        root.join(format!("UnrealEngine/{}", project_dir)),
-        root.join(project_dir),
-    ];
-
-    let default_path = root.join(project_dir);
-    let project_path = project_candidates
-        .iter()
-        .find(|p| {
-            p.exists()
-                && std::fs::read_dir(p)
-                    .map(|mut d| d.next().is_some())
-                    .unwrap_or(false)
-        })
-        .unwrap_or(&default_path);
-
-    // Build the relative project prefix for p4 sync paths
-    let project_rel = project_path
-        .strip_prefix(root)
-        .unwrap_or(Path::new(project_dir))
-        .to_string_lossy()
-        .replace('\\', "/");
-
-    let mut paths = Vec::new();
-    if let Ok(entries) = std::fs::read_dir(project_path) {
-        for entry in entries.flatten() {
-            let name = entry.file_name().to_string_lossy().to_string();
-
-            // Fully excluded top-level directory (e.g. "Binaries", "Intermediate")
-            if exclusions.contains(&name) {
-                continue;
-            }
-
-            // Check for nested exclusions (e.g. "Content/Developers", "Content/TestData")
-            let nested_exclusions: Vec<&String> = exclusions
-                .iter()
-                .filter(|e| e.starts_with(&format!("{}/", name)))
-                .collect();
-
-            if nested_exclusions.is_empty() {
-                // No nested exclusions — include whole directory
-                paths.push(format!("{}/{}/...", project_rel, name));
-            } else {
-                // Has nested exclusions — list children, skip excluded sub-paths
-                let child_dir = project_path.join(&name);
-                if let Ok(child_entries) = std::fs::read_dir(&child_dir) {
-                    for child_entry in child_entries.flatten() {
-                        let child_name = child_entry.file_name().to_string_lossy().to_string();
-                        let full_child = format!("{}/{}", name, child_name);
-                        if !exclusions.contains(&full_child) {
-                            paths.push(format!("{}/{}/{}/...", project_rel, name, child_name));
-                        }
-                    }
-                }
-            }
-        }
-    }
-
-    // Workspace-root scope: also resolve UnrealEngine/ paths (per D-03, D-04, D-06)
-    if workspace_root_scope {
-        let ue_dir = root.join("UnrealEngine");
-        if ue_dir.exists() {
-            if let Ok(ue_entries) = std::fs::read_dir(&ue_dir) {
-                for ue_entry in ue_entries.flatten() {
-                    let ue_name = ue_entry.file_name().to_string_lossy().to_string();
-
-                    if ue_name == "Engine" {
-                        // Enumerate Engine children, skip Binaries (hardcoded exclusion per D-06)
-                        let engine_dir = ue_dir.join("Engine");
-                        if let Ok(engine_entries) = std::fs::read_dir(&engine_dir) {
-                            for eng_entry in engine_entries.flatten() {
-                                let eng_name = eng_entry.file_name().to_string_lossy().to_string();
-                                if eng_name == "Binaries" {
-                                    continue;
-                                }
-                                paths.push(format!("UnrealEngine/Engine/{}/...", eng_name));
-                            }
-                        }
-                    } else {
-                        // Skip the project dir itself — already covered
-                        // granularly above as
-                        // UnrealEngine/<project_dir>/<child>/... . A catch-all
-                        // here re-covers the same files; p4 sync dedupes
-                        // overlapping paths at transfer time, but `p4 sync -N`
-                        // estimates each path independently → the project's
-                        // byte estimate gets counted twice in the denominator
-                        // (saw ~959.7 GB phantom bytes on a Revision/@CL
-                        // sync — bogus byte-bar denominator; quick-260707-s1y).
-                        // Other UE sibling subdirs (FeaturePacks, etc.) still
-                        // get their catch-all — the guard is targeted.
-                        if ue_name == project_dir {
-                            continue;
-                        }
-                        paths.push(format!("UnrealEngine/{}/...", ue_name));
-                    }
-                }
-            }
-        }
-    }
-
-    // Fallback: if no paths resolved (directory doesn't exist), use default
-    if paths.is_empty() {
-        vec!["//...".to_string()]
-    } else {
-        paths
-    }
+pub fn resolve_non_excluded_paths(root_path:&str, project_dir:&str, exclusions:&[String], workspace_root_scope:bool)->Vec<String>{
+    crate::services::p4_paths::resolve_paths(root_path,project_dir,exclusions,workspace_root_scope)
 }
+
+fn sync_has_file_spec(args:&[String])->bool {args.iter().skip(1).any(|arg|!arg.starts_with('-'))}
+fn empty_sync_scope()->AppError {AppError::Process("No valid included P4 file scope; sync not started.".into())}
 
 pub fn build_p4_sync_args(
     options: &SyncOptions,
@@ -481,6 +357,7 @@ struct ActiveBehindCheck {
 }
 
 pub struct P4Executor {
+    program: std::path::PathBuf,
     active_behind_check: Mutex<Option<ActiveBehindCheck>>,
     next_behind_check_id: AtomicU64,
 }
@@ -501,12 +378,43 @@ fn p4_global_args(workspace: &WorkspaceConfig) -> Vec<String> {
     ]
 }
 
+fn p4_command(program:&std::path::Path,workspace:&WorkspaceConfig,progress:bool)->Command {
+    let mut cmd=Command::new(program);
+    command_no_window(&mut cmd);
+    let root=std::path::absolute(&workspace.root_path).unwrap_or_else(|_|std::path::PathBuf::from(&workspace.root_path));
+    cmd.current_dir(&root);
+    if progress {cmd.arg("-I");}
+    let mut args=p4_global_args(workspace);args.pop();
+    cmd.args(args).arg(root).stdin(Stdio::null()).kill_on_drop(true);
+    cmd
+}
+
+async fn stop_audit_child<T>(child:&mut tokio::process::Child,reader:&tokio::task::JoinHandle<T>,stage:&str)->Result<(),AppError>{
+    reader.abort();
+    match tokio::time::timeout(std::time::Duration::from_secs(5),cancel_child(child)).await {
+        Ok(Ok(()))=>Ok(()),Ok(Err(e))=>Err(AppError::Process(format!("Could not terminate audit {stage}: {e}"))),
+        Err(_)=>Err(AppError::Process(format!("Audit {stage} termination timed out")))
+    }
+}
+async fn drain_audit_reader<T>(mut reader:tokio::task::JoinHandle<T>,stage:&str)->Result<T,AppError>{
+    match tokio::time::timeout(std::time::Duration::from_secs(5),&mut reader).await {
+        Ok(Ok(v))=>Ok(v),Ok(Err(e))=>Err(AppError::Process(format!("Audit {stage} drain failed: {e}"))),
+        Err(_)=>{reader.abort();Err(AppError::Process(format!("Audit {stage} drain timed out")))}
+    }
+}
 impl P4Executor {
     pub fn new() -> Self {
         Self {
+            program: std::path::PathBuf::from("p4"),
             active_behind_check: Mutex::new(None),
             next_behind_check_id: AtomicU64::new(0),
         }
+    }
+
+    #[cfg(feature="functional-test")]
+    pub fn with_test_program(program:std::path::PathBuf)->Self {
+        assert!(program.is_absolute());
+        Self{program,..Self::new()}
     }
 
     pub async fn begin_behind_check(&self) -> (u64, CancellationToken) {
@@ -591,15 +499,9 @@ impl P4Executor {
         }
     }
 
-    fn build_p4_command(&self, workspace: &WorkspaceConfig, args: &[&str]) -> Command {
-        let mut cmd = Command::new("p4");
-        command_no_window(&mut cmd);
-        // quick-260718-eje: globals via the shared helper — carries `-s`
-        // (script mode) first, so all 9 helper call sites get tagged output.
-        cmd.args(p4_global_args(workspace));
-        cmd.args(args);
-        cmd.stdin(Stdio::null());
-        cmd
+    fn build_p4_command(&self,workspace:&WorkspaceConfig,args:&[&str])->Command {
+        let mut cmd=p4_command(&self.program,workspace,false);
+        cmd.args(args);cmd
     }
 
     pub async fn get_have_changelist(
@@ -721,16 +623,14 @@ impl P4Executor {
             &workspace.project_dir,
             &options.target_cl,
         );
+        if !sync_has_file_spec(&args) { return Err(empty_sync_scope()); }
         let args_refs: Vec<&str> = args.iter().map(|s| s.as_str()).collect();
 
         // Build command with -I global flag for progress indicators.
         // quick-260718-eje: keep `-I` (inert on a pipe; dropping it is a
         // separate user decision — it silently disables --parallel), and add
         // `-s` via the shared globals so every stdout line is severity-tagged.
-        let mut cmd = Command::new("p4");
-        command_no_window(&mut cmd);
-        cmd.arg("-I");
-        cmd.args(p4_global_args(workspace));
+        let mut cmd = p4_command(&self.program, workspace, true);
         cmd.args(&args_refs);
 
         let mut child = spawn_with_retry(
@@ -800,6 +700,9 @@ impl P4Executor {
         // capture moved INTO the spawn closure (no Arc/Mutex — Pitfall 4).
         // Mirrors the existing fc/lps/sync_writer pattern.
         let mut stdout_collector = WarningCollector::new();
+        let target_sync=options.target_cl.is_some();
+        let target_incomplete=Arc::new(AtomicBool::new(false));
+        let target_stdout=target_incomplete.clone();
         let stdout_task = tokio::spawn(async move {
             // Phase 12 / D-09: catch_unwind_future keeps a panic from silently
             // killing the drain while child.wait() in the select! below hangs on
@@ -825,6 +728,7 @@ impl P4Executor {
                             // non-interfering — it reads the line and returns
                             // (capture rule is union of severity + tail-pattern).
                             stdout_collector.ingest(&line, DrainOrigin::Stdout);
+                            if target_sync && line.contains("is opened at a later revision - not changed") {target_stdout.store(true,Ordering::Relaxed);}
                             let current = if parse_sync_file_count(&line) > 0 {
                             fc.fetch_add(1, Ordering::Relaxed) + 1
                         } else {
@@ -970,6 +874,7 @@ impl P4Executor {
         // Phase 13 WARN-16: stderr forces Error severity — one collector,
         // single-owner capture (no Arc/Mutex — Pitfall 4).
         let mut stderr_collector = WarningCollector::new();
+        let target_stderr=target_incomplete.clone();
         let stderr_task = tokio::spawn(async move {
             // Phase 12 / D-09: catch_unwind_future wrap (async-aware twin of
             // std::catch_unwind — see stdout_task above for rationale).
@@ -984,6 +889,7 @@ impl P4Executor {
                             // Phase 13 WARN-16: ingest EVERY line. DrainOrigin::Stderr
                             // forces Error severity (regardless of the -s tag).
                             stderr_collector.ingest(&line, DrainOrigin::Stderr);
+                            if target_sync && line.contains("is opened at a later revision - not changed") {target_stderr.store(true,Ordering::Relaxed);}
                             log_buf.push(line);
                         let should_flush_log = log_buf.len() >= 500
                             || last_log_flush.elapsed() >= std::time::Duration::from_millis(200);
@@ -1170,12 +1076,13 @@ impl P4Executor {
                     // raw lines remain on disk in sync-<run_id>.log (T-13-07).
                     return Err(AppError::P4Command(status.code()));
                 }
+                if target_incomplete.load(Ordering::Relaxed) {return Err(AppError::Process("Target changelist not fully synced: an open edit at a later revision was not changed. Local edits were preserved; review them before retrying.".into()));}
                 // AGG-19: merge the two drains' finalized Vecs. The pure fn
                 // re-buckets + re-caps at 500 internally (Open Question 2 = yes).
                 merge_warning_lists([stdout_warnings, stderr_warnings])
             }
             _ = cancel.cancelled() => {
-                let _ = child.kill().await;
+                let _ = cancel_child(&mut child).await;
                 // D-06: drop warnings on cancel — await only to release the
                 // JoinHandles (the Vecs themselves are discarded).
                 let _ = stdout_task.await;
@@ -1467,7 +1374,7 @@ impl P4Executor {
                 Ok(((), merged))
             }
             _ = cancel.cancelled() => {
-                let _ = child.kill().await;
+                let _ = cancel_child(&mut child).await;
                 // D-06: drop warnings on cancel — await only to release JoinHandles.
                 let _ = stdout_task.await;
                 let _ = stderr_task.await;
@@ -1518,10 +1425,7 @@ impl P4Executor {
 
         // Keep `-I` (follow `sync()`): the engine builder can pass `--parallel`,
         // and `--parallel` is silently disabled without `-I`.
-        let mut cmd = Command::new("p4");
-        command_no_window(&mut cmd);
-        cmd.arg("-I");
-        cmd.args(p4_global_args(workspace));
+        let mut cmd = p4_command(&self.program, workspace, true);
         cmd.args(&args_refs);
 
         let mut child = spawn_with_retry(
@@ -1773,7 +1677,7 @@ impl P4Executor {
                 ))
             }
             _ = cancel.cancelled() => {
-                let _ = child.kill().await;
+                let _ = cancel_child(&mut child).await;
                 // Drop warnings on cancel — await only to release JoinHandles.
                 let _ = stdout_task.await;
                 let _ = stderr_task.await;
@@ -1801,15 +1705,9 @@ impl P4Executor {
         // `count_engine_sync` reuses exactly one body; the public signature and
         // behaviour are unchanged, so the three existing call sites stay
         // byte-identical (delegation guard).
-        let full_args = insert_sync_flag(
-            &build_p4_sync_args(
-                options,
-                &workspace.root_path,
-                &workspace.project_dir,
-                &options.target_cl,
-            ),
-            "-n",
-        );
+        let args=build_p4_sync_args(options,&workspace.root_path,&workspace.project_dir,&options.target_cl);
+        if !sync_has_file_spec(&args) { return Err(empty_sync_scope()); }
+        let full_args=insert_sync_flag(&args,"-n");
         self.dry_run_sync_with_args(workspace, &full_args, cancel, process_manager)
             .await
     }
@@ -1819,11 +1717,11 @@ impl P4Executor {
     /// both the project sync via `dry_run_sync` and the engine update via
     /// `count_engine_sync` share one spawn/parse/timeout contract).
     ///
-    /// Preserves every existing contract verbatim: the `step=dryRun` StepScope
+    /// Preserves the process lifecycle contract: the `step=dryRun` StepScope
     /// and its done/failed/cancelled markers, `build_p4_command`,
     /// `spawn_with_retry` (stderr null), `track_pid`, the render_* lifecycle
-    /// lines, the 120 s timeout, the `parse_sync_file_count` counting, `Ok(0)`
-    /// on non-success, `Ok(0)` on timeout, `Err(AppError::Cancelled)` on cancel.
+    /// lines, the 120 s timeout, the `parse_sync_file_count` counting, error
+    /// on non-success/timeout, `Err(AppError::Cancelled)` on cancel.
     async fn dry_run_sync_with_args(
         &self,
         workspace: &WorkspaceConfig,
@@ -1871,12 +1769,12 @@ impl P4Executor {
         let read_task = tokio::spawn(async move {
             let mut lines = stdout_reader.lines();
             let mut count: u64 = 0;
-            while let Ok(Some(line)) = lines.next_line().await {
+            while let Some(line) = lines.next_line().await? {
                 if parse_sync_file_count(&line) > 0 {
                     count += 1;
                 }
             }
-            count
+            Ok::<u64, std::io::Error>(count)
         });
 
         let pid_for_log = child.id().unwrap_or(0);
@@ -1888,10 +1786,10 @@ impl P4Executor {
                 match result {
                     Ok(status) => {
                         let status = status.map_err(AppError::ProcessSpawn)?;
-                        let count = read_task.await.unwrap_or(0);
+                        let count = read_task.await.map_err(|_| AppError::Process("P4 dry-run output task failed".into()))?.map_err(AppError::ProcessSpawn)?;
                         // INSTR-09 / D-09: process.exited — emit BEFORE the
                         // success check so the terminal lifecycle line always
-                        // fires (success or `Ok(0)` fallback).
+                        // fires (success or failure).
                         info!(
                             "{}",
                             render_exited_line(
@@ -1902,16 +1800,16 @@ impl P4Executor {
                         );
                         if !status.success() {
                             _dry_scope.failed();
-                            return Ok(0);
+                            return Err(AppError::P4Command(status.code()));
                         }
                         info!("[dry_run] completed, total files: {count}");
                         _dry_scope.done(&format!("files_behind={count}"));
                         Ok(count)
                     }
                     Err(_) => {
-                        let _ = child.kill().await;
+                        let _ = cancel_child(&mut child).await;
                         let _ = read_task.await;
-                        warn!("[dry_run] timed out after 120s, proceeding with total=0");
+                        warn!("[dry_run] timed out after 120s; count unknown");
                         // INSTR-09 / D-09: record the timeout as an exit-with-
                         // no-code (child killed, code unknown). The dry-run
                         // step is marked failed so Drop logs `failed` terminal.
@@ -1924,12 +1822,12 @@ impl P4Executor {
                             )
                         );
                         _dry_scope.failed();
-                        Ok(0)
+                        Err(AppError::Process("P4 dry-run timed out; count unknown".into()))
                     }
                 }
             }
             _ = cancel.cancelled() => {
-                let _ = child.kill().await;
+                let _ = cancel_child(&mut child).await;
                 let _ = read_task.await;
                 warn!("[dry_run] cancelled by user");
                 // INSTR-09 / D-09: process.cancelled on the cancel arm.
@@ -1972,15 +1870,9 @@ impl P4Executor {
         // -n insertion shape. Delegates to the shared
         // `sync_n_total_bytes_with_args`; the public signature/behaviour are
         // unchanged, so the existing call site stays byte-identical.
-        let full_args = insert_sync_flag(
-            &build_p4_sync_args(
-                options,
-                &workspace.root_path,
-                &workspace.project_dir,
-                &options.target_cl,
-            ),
-            "-N",
-        );
+        let args=build_p4_sync_args(options,&workspace.root_path,&workspace.project_dir,&options.target_cl);
+        if !sync_has_file_spec(&args) { return None; }
+        let full_args=insert_sync_flag(&args,"-N");
         self.sync_n_total_bytes_with_args(workspace, &full_args)
             .await
     }
@@ -2233,53 +2125,23 @@ impl P4Executor {
         };
 
         // 120s timeout + cancel for reconcile (mirrors dry_run_sync).
-        let reconcile_outcome: Result<(), AppError> = tokio::select! {
-            result = tokio::time::timeout(
-                std::time::Duration::from_secs(120),
-                reconcile_child.wait(),
-            ) => {
-                match result {
-                    Ok(status) => {
-                        let status = status.map_err(AppError::ProcessSpawn)?;
-                        info!(
-                            "{}",
-                            render_exited_line(
-                                reconcile_pid,
-                                status.code(),
-                                reconcile_start.elapsed().as_millis()
-                            )
-                        );
-                        if !status.success() {
-                            warn!("[audit] reconcile non-success status; returning partial report");
-                        }
-                        Ok(())
-                    }
-                    Err(_) => {
-                        // Timeout — the child is still running; we can't take its
-                        // stdout back, so abandon the read task and let it drop.
-                        // (The partial report from lines read before timeout is
-                        // already collected; we just lose the tail.)
-                        warn!("[audit] reconcile timed out after 120s, returning partial report");
-                        info!(
-                            "{}",
-                            render_exited_line(
-                                reconcile_pid,
-                                None,
-                                reconcile_start.elapsed().as_millis()
-                            )
-                        );
-                        Ok(())
-                    }
+        let reconcile_status=tokio::select! {
+            r=tokio::time::timeout(std::time::Duration::from_secs(120),reconcile_child.wait())=>{
+                match r {
+                    Ok(Ok(status))=>status,
+                    Ok(Err(e))=>{let _=stop_audit_child(&mut reconcile_child,&reconcile_read_task,"reconcile").await;return Err(AppError::ProcessSpawn(e));},
+                    Err(_)=>{stop_audit_child(&mut reconcile_child,&reconcile_read_task,"reconcile").await?;return Err(AppError::Process("P4 audit reconcile timed out; report incomplete".into()));}
                 }
             }
-            _ = cancel.cancelled() => {
-                warn!("[audit] cancelled by user during reconcile");
-                _audit_scope.cancelled();
-                return Err(AppError::Cancelled);
-            }
+            _=cancel.cancelled()=>{stop_audit_child(&mut reconcile_child,&reconcile_read_task,"reconcile").await?;_audit_scope.cancelled();return Err(AppError::Cancelled);}
         };
-        let (not_in_depot, missing_on_disk, differs) = reconcile_read_task.await.unwrap_or_default();
-        reconcile_outcome?;
+        info!("{}",render_exited_line(reconcile_pid,reconcile_status.code(),reconcile_start.elapsed().as_millis()));
+        if !reconcile_status.success() {
+            reconcile_read_task.abort();
+            return Err(AppError::Process(format!("P4 audit reconcile failed (exit {:?}); report incomplete",reconcile_status.code())));
+        }
+        let (not_in_depot, missing_on_disk, differs)=drain_audit_reader(reconcile_read_task,"reconcile").await?;
+
 
         // --- (2) p4 where <whitelist> ---
         // Surfaces unmapped files (the stream-switch orphan case). `p4 where`
@@ -2331,49 +2193,23 @@ impl P4Executor {
             tokio::spawn(async { Vec::<String>::new() })
         };
 
-        let where_outcome: Result<(), AppError> = tokio::select! {
-            result = tokio::time::timeout(
-                std::time::Duration::from_secs(120),
-                where_child.wait(),
-            ) => {
-                match result {
-                    Ok(status) => {
-                        let status = status.map_err(AppError::ProcessSpawn)?;
-                        info!(
-                            "{}",
-                            render_exited_line(
-                                where_pid,
-                                status.code(),
-                                where_start.elapsed().as_millis()
-                            )
-                        );
-                        if !status.success() {
-                            warn!("[audit] where non-success status; returning partial report");
-                        }
-                        Ok(())
-                    }
-                    Err(_) => {
-                        warn!("[audit] where timed out after 120s, returning partial report");
-                        info!(
-                            "{}",
-                            render_exited_line(
-                                where_pid,
-                                None,
-                                where_start.elapsed().as_millis()
-                            )
-                        );
-                        Ok(())
-                    }
+        let where_status=tokio::select! {
+            r=tokio::time::timeout(std::time::Duration::from_secs(120),where_child.wait())=>{
+                match r {
+                    Ok(Ok(status))=>status,
+                    Ok(Err(e))=>{let _=stop_audit_child(&mut where_child,&where_read_task,"where").await;return Err(AppError::ProcessSpawn(e));},
+                    Err(_)=>{stop_audit_child(&mut where_child,&where_read_task,"where").await?;return Err(AppError::Process("P4 audit where timed out; report incomplete".into()));}
                 }
             }
-            _ = cancel.cancelled() => {
-                warn!("[audit] cancelled by user during where");
-                _audit_scope.cancelled();
-                return Err(AppError::Cancelled);
-            }
+            _=cancel.cancelled()=>{stop_audit_child(&mut where_child,&where_read_task,"where").await?;_audit_scope.cancelled();return Err(AppError::Cancelled);}
         };
-        let unmapped = where_read_task.await.unwrap_or_default();
-        where_outcome?;
+        info!("{}",render_exited_line(where_pid,where_status.code(),where_start.elapsed().as_millis()));
+        if !where_status.success() {
+            where_read_task.abort();
+            return Err(AppError::Process(format!("P4 audit where failed (exit {:?}); report incomplete",where_status.code())));
+        }
+        let unmapped=drain_audit_reader(where_read_task,"where").await?;
+
 
         // --- (3) p4 resolve -n <whitelist> ---
         // Surfaces files left in a needs-resolve (conflict-pending) state after
@@ -2438,49 +2274,23 @@ impl P4Executor {
             tokio::spawn(async { Vec::<String>::new() })
         };
 
-        let resolve_outcome: Result<(), AppError> = tokio::select! {
-            result = tokio::time::timeout(
-                std::time::Duration::from_secs(120),
-                resolve_child.wait(),
-            ) => {
-                match result {
-                    Ok(status) => {
-                        let status = status.map_err(AppError::ProcessSpawn)?;
-                        info!(
-                            "{}",
-                            render_exited_line(
-                                resolve_pid,
-                                status.code(),
-                                resolve_start.elapsed().as_millis()
-                            )
-                        );
-                        if !status.success() {
-                            warn!("[audit] resolve non-success status; returning partial report");
-                        }
-                        Ok(())
-                    }
-                    Err(_) => {
-                        warn!("[audit] resolve timed out after 120s, returning partial report");
-                        info!(
-                            "{}",
-                            render_exited_line(
-                                resolve_pid,
-                                None,
-                                resolve_start.elapsed().as_millis()
-                            )
-                        );
-                        Ok(())
-                    }
+        let resolve_status=tokio::select! {
+            r=tokio::time::timeout(std::time::Duration::from_secs(120),resolve_child.wait())=>{
+                match r {
+                    Ok(Ok(status))=>status,
+                    Ok(Err(e))=>{let _=stop_audit_child(&mut resolve_child,&resolve_read_task,"resolve").await;return Err(AppError::ProcessSpawn(e));},
+                    Err(_)=>{stop_audit_child(&mut resolve_child,&resolve_read_task,"resolve").await?;return Err(AppError::Process("P4 audit resolve timed out; report incomplete".into()));}
                 }
             }
-            _ = cancel.cancelled() => {
-                warn!("[audit] cancelled by user during resolve");
-                _audit_scope.cancelled();
-                return Err(AppError::Cancelled);
-            }
+            _=cancel.cancelled()=>{stop_audit_child(&mut resolve_child,&resolve_read_task,"resolve").await?;_audit_scope.cancelled();return Err(AppError::Cancelled);}
         };
-        let needs_resolve = resolve_read_task.await.unwrap_or_default();
-        resolve_outcome?;
+        info!("{}",render_exited_line(resolve_pid,resolve_status.code(),resolve_start.elapsed().as_millis()));
+        if !resolve_status.success() {
+            resolve_read_task.abort();
+            return Err(AppError::Process(format!("P4 audit resolve failed (exit {:?}); report incomplete",resolve_status.code())));
+        }
+        let needs_resolve=drain_audit_reader(resolve_read_task,"resolve").await?;
+
 
         // Diagnostic: the bound p4 stream (context for WHY files are unmapped).
         // Non-fatal — get_client_stream returns Ok(None) on p4 failure.
@@ -3199,6 +3009,13 @@ pub fn parse_where_line(line: &str) -> Option<(bool, String)> {
         return Some((false, extract_whitelist_relative_path(path)));
     }
 
+    if let Some(excluded)=line.strip_prefix('-').filter(|rest|rest.starts_with("//")){
+        if let Some((depot,_))=excluded.split_once(" //"){return Some((false,extract_whitelist_relative_path(depot)));}
+    }
+    if let Some((depot,remainder))=line.strip_prefix("//").and_then(|_|line.split_once(" //")){
+        if depot.starts_with("//")&&remainder.contains(' '){return Some((true,extract_whitelist_relative_path(depot)));}
+    }
+
     // Mapped: "depot client local" — 3 whitespace-separated path tokens.
     // p4 where emits exactly 3 space-separated paths for a mapped file.
     let tokens: Vec<&str> = line.split_whitespace().collect();
@@ -3383,6 +3200,15 @@ pub fn build_audit_whitelist_args(root_path: &str, project_dir: &str) -> Vec<Str
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn recovered_where_exclusion_map_is_unmapped() {
+        assert_eq!(parse_where_line("info: -//depot/ExampleGame/Source/... //ExampleClient/ExampleGame/Source/... /tmp/example/Source/..."), Some((false,"Source/...".to_owned())));
+    }
+    #[test]
+    fn recovered_where_preserves_literal_spaces() {
+        assert_eq!(parse_where_line("info: //depot/ExampleGame/Source/Hello World.cpp //ExampleClient/ExampleGame/Source/Hello World.cpp /tmp/example path/Source/Hello World.cpp"), Some((true,"Source/Hello World.cpp".to_owned())));
+    }
+
     use std::fs;
 
     #[test]
@@ -4816,7 +4642,7 @@ exit: 0
     #[test]
     fn test_is_sharing_violation_os_error_32() {
         let e = std::io::Error::from_raw_os_error(32);
-        assert!(is_sharing_violation(&e));
+        assert_eq!(is_sharing_violation(&e), cfg!(windows));
     }
 
     #[test]

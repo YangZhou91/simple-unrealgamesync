@@ -145,6 +145,7 @@ pub async fn export_log(app: AppHandle) -> Result<String, String> {
 /// because the spawn is fire-and-forget — we never read the child's output and
 /// never `.await` it; the blocking `spawn()` itself returns once the OS has
 /// launched the process.
+#[cfg(target_os = "windows")]
 fn spawn_explorer_select(log_path: &Path) -> Result<(), String> {
     let mut cmd = std::process::Command::new("explorer");
     // `/select,<file>` opens Explorer with <file> highlighted. raw_arg keeps
@@ -164,5 +165,17 @@ fn spawn_explorer_select(log_path: &Path) -> Result<(), String> {
 fn apply_no_window(cmd: &mut std::process::Command) {
     cmd.creation_flags(CREATE_NO_WINDOW);
 }
-#[cfg(not(target_os = "windows"))]
-fn apply_no_window(_cmd: &mut std::process::Command) {}
+#[cfg(target_os = "linux")]
+fn spawn_explorer_select(log_path: &Path) -> Result<(), String> {
+    let folder = log_path.parent().ok_or_else(|| "log path has no parent".to_string())?;
+    let mut child = std::process::Command::new("xdg-open")
+        .arg(folder)
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .spawn()
+        .map_err(|e| format!("Could not open log folder with xdg-open: {e}"))?;
+    // Reap the launcher without blocking the user's UI.
+    std::thread::spawn(move || { let _ = child.wait(); });
+    Ok(())
+}

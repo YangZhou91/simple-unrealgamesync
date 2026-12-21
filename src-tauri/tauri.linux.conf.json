@@ -1,0 +1,1 @@
+{"bundle":{"targets":["deb"],"createUpdaterArtifacts":false,"category":"DeveloperTool","shortDescription":"Perforce and Git workspace synchronization for Unreal Engine","longDescription":"Manage, synchronize, audit and recover source-build Unreal Engine workspaces with native Perforce and Git clients."}}

@@ -92,6 +92,7 @@ function fixtureChangelists(afterCl: string | null) {
  * top before the dynamic App import.
  */
 export function createHarness(): void {
+  Object.defineProperty(window, "__TAURI_OS_PLUGIN_INTERNALS__", {configurable: true,value: {platform:"windows"}});
   mockWindows("main");
   // mockIPC's callback types payload as the InvokeArgs union; every command
   // in this table receives a plain object — narrow once at the boundary.

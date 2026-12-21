@@ -2,10 +2,21 @@
 name = "simple-unrealgamesync"
 version = "1.9.0"
 edition = "2021"
+default-run = "simple-unrealgamesync"
 
 [lib]
 name = "simple_unrealgamesync_lib"
 crate-type = ["staticlib", "cdylib", "rlib"]
+
+[features]
+functional-test = []
+
+[[bin]]
+name = "sugs-test-fake-cli"
+path = "tests/support/fake_cli.rs"
+required-features = ["functional-test"]
+test = false
+bench = false
 
 [build-dependencies]
 tauri-build = { version = "2", features = [] }
@@ -32,3 +43,6 @@ chrono = { version = "0.4", features = ["clock"] }
 tokio-util = { version = "0.7", features = ["rt"] }
 uuid = { version = "1", features = ["v4"] }
 sysinfo = "0.32"
+
+[target.'cfg(target_os = "linux")'.dependencies]
+libc = "0.2"

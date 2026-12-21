@@ -65,6 +65,7 @@ const zh: Record<MessageKey, string> = {
 
   // ---- Phase 20: IdlePanel ----
   "sync.idle.ready": "准备同步",
+  "sync.behind.failed": "Perforce 检查失败，同步状态未知",
   "sync.behind.checking": "正在检查 Perforce 更新…",
   "sync.behind.one": "{n} 个文件较新",
   "sync.behind.other": "{n} 个文件较新",
@@ -108,6 +109,7 @@ const zh: Record<MessageKey, string> = {
   "sync.running.title": "正在同步项目",
   "sync.running.targetHead": "同步至最新版本 · HEAD",
   "sync.progress.p4.title": "正在同步项目内容",
+  "sync.progress.diskEstimate": "磁盘写入估算：{value}",
   "sync.progress.filesLabel": "文件进度",
   "sync.log.title": "同步输出",
 
@@ -183,7 +185,7 @@ const zh: Record<MessageKey, string> = {
   "workspace.form.name": "名称",
   "workspace.form.namePlaceholder": "我的工作区",
   "workspace.form.rootPath": "根路径",
-  "workspace.form.rootPathPlaceholder": "E:\\UnrealProject",
+  "workspace.form.rootPathPlaceholder": "UnrealProject 根目录",
   "workspace.form.browse": "浏览文件夹",
   "workspace.form.projectDir": "项目目录",
   "workspace.form.projectDirPlaceholder": "MyGame",
@@ -210,6 +212,10 @@ const zh: Record<MessageKey, string> = {
   "workspace.sidebar.settingsAria": "设置",
   "workspace.sidebar.title": "工作区",
   "workspace.sidebar.add": "添加工作区",
+  "workspace.sidebar.perforceUnavailable": "Perforce 不可用",
+  "workspace.sidebar.perforceChecking": "正在检查 Perforce",
+  "workspace.sidebar.perforceUnknown": "Perforce 未检查",
+  "workspace.sidebar.unverifiedAria": "连接未验证",
   "workspace.sidebar.perforceReady": "Perforce 就绪",
   "workspace.sidebar.connectedAria": "已连接",
 
@@ -264,8 +270,8 @@ const zh: Record<MessageKey, string> = {
   "settings.description.workspace": "配置 {name} 的同步选项",
   "settings.startup.title": "启动",
   "settings.startup.description":
-    "下次 Windows 登录时隐藏到托盘启动。请在已安装的应用中开启，以便启动项指向正式版 exe。",
-  "settings.startup.launch": "随 Windows 登录启动",
+    "下次桌面登录时隐藏到托盘启动。请在已安装的应用中开启。",
+  "settings.startup.launch": "随登录启动",
   "settings.startup.error": "✗ {message}",
   "settings.logs.title": "日志",
   "settings.logs.resolving": "正在解析…",
@@ -313,6 +319,9 @@ const zh: Record<MessageKey, string> = {
   "layout.changelog.description": "本构建包含的近期更改。",
   "layout.changelog.empty": "无 git 历史",
   "layout.updater.availableTitle": "v{version} 可用 — 点击安装",
+  "layout.updater.manualDebian": "手动更新",
+  "layout.updater.manualDebianTitle": "此平台尚无签名自动更新包，请手动安装新版本。",
+  "settings.network.manualUpdate": "此平台使用手动安装包更新，自动更新代理设置不可用。",
   "layout.updater.checkAria": "检查更新",
   "layout.updater.askTitle": "发现更新",
   "layout.updater.askBody": "版本 {version} 可用。现在安装？应用将重启。",
