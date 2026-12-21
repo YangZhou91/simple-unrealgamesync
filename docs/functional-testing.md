@@ -77,3 +77,5 @@ root project file while retaining their have revisions, tests an excluded
 missing file and an opened edit, and verifies historical bytes and an
 idempotent repeat. The dependency mock gate checks exact scope and recovery
 command ordering and incomplete recovery failure.
+
+**Opened files:** pre-release regression also detects missing local bytes in included pending edits/adds without reverting them. Pending deletion and move/delete are intentionally absent and are excluded from this check. Lost unshelved edits require user review; the base revision cannot restore unsubmitted content.

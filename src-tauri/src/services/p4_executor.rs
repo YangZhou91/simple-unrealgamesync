@@ -679,7 +679,9 @@ impl P4Executor {
             } else if line == "exit: 0" {
                 saw_exit = true;
             } else if line.starts_with("error:") ||
-                (line.starts_with("warning:") && !line.to_ascii_lowercase().ends_with(" - no such file(s).")) ||
+                (line.starts_with("warning:") &&
+                    !line.to_ascii_lowercase().ends_with(" - no such file(s).") &&
+                    !(args.iter().any(|a| a == "-Ro") && line.to_ascii_lowercase().ends_with(" - file(s) not opened on this client."))) ||
                 line.starts_with("info1: unmap") || line.starts_with("exit:") ||
                 (!line.is_empty() && !line.starts_with("warning:") &&
                     !(field == "path" && (line.starts_with("info1: depotFile ") || line.starts_with("info1: clientFile ")))) {
@@ -769,6 +771,48 @@ impl P4Executor {
         }
         if result.is_empty() { return Err(empty_sync_scope()); }
         Ok(result.into_iter().collect())
+    }
+
+    /// P4 clean deliberately ignores all pending opens. Detect lost local
+    /// bytes in included pending add/edit/integrate/move-add records without
+    /// reverting, recreating, or treating intended deletes as corruption.
+    async fn verify_opened_files_present(&self, workspace: &WorkspaceConfig,
+        scopes: &[String], cancel: &CancellationToken) -> Result<(), AppError> {
+        use crate::services::p4_paths::{compare, literal, safe_relative};
+        let root = workspace.root_path.replace('\\', "/");
+        let prefix = format!("{}/", root.trim_end_matches('/'));
+        let mut missing = 0usize;
+        for chunk in scopes.chunks(24) {
+            let mut args = vec!["fstat".into(), "-Ro".into(), "-F".into(),
+                "^(action=delete | action=move/delete)".into(), "-T".into(), "clientFile".into()];
+            args.extend(chunk.iter().cloned());
+            let paths = self.scope_query(workspace, &args, "clientFile", cancel).await?;
+            for local in paths {
+                if cancel.is_cancelled() { return Err(AppError::Cancelled); }
+                let local = local.replace('\\', "/");
+                let rel = local.split('/').skip(prefix.trim_end_matches('/').split('/').count())
+                    .collect::<Vec<_>>().join("/");
+                let rel = safe_relative(&rel).ok_or_else(empty_sync_scope)?;
+                let spec = literal(&rel, false).ok_or_else(empty_sync_scope)?;
+                if !compare(&local).starts_with(&compare(&prefix)) ||
+                    !chunk.iter().any(|scope| scope == "//..." ||
+                        compare(scope) == compare(&spec) ||
+                        scope.strip_suffix("/...").is_some_and(|p| compare(&spec).starts_with(&format!("{}/", compare(p))))) {
+                    return Err(AppError::Process("P4 opened-file verification returned a path outside the approved scope".into()));
+                }
+                match std::fs::symlink_metadata(std::path::Path::new(&local)) {
+                    Ok(metadata) if metadata.is_file() || metadata.file_type().is_symlink() => {},
+                    Ok(_) => { missing += 1; },
+                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => { missing += 1; },
+                    Err(e) => return Err(AppError::Process(format!("Cannot verify local opened-file existence: {}", e.kind()))),
+                }
+            }
+        }
+        if missing != 0 {
+            return Err(AppError::Process(format!(
+                "P4 workspace incomplete: {missing} opened files are missing locally. Review pending changes; unshelved edits cannot be recovered from depot history.")));
+        }
+        Ok(())
     }
 
     /// Native missing-only clean pass. -d is essential: without it clean
@@ -1348,6 +1392,7 @@ impl P4Executor {
             }
             total = total.saturating_add(restored);
         }
+        self.verify_opened_files_present(workspace, &scopes, &cancel).await?;
         // AGG-18: the tuple `(files_synced, merged_warnings)` flows back to
         // the orchestrator's p4_sync() helper.
         Ok((total, merged))
