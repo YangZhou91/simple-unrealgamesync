@@ -1,0 +1,60 @@
+name: Disposable P4 recovery integration
+on:
+  workflow_dispatch:
+  push:
+    branches: ["fix/p4-missing-file-recovery"]
+permissions:
+  contents: read
+jobs:
+  p4-scratch:
+    runs-on: ubuntu-latest
+    container: debian:13
+    env:
+      CARGO_PROFILE_TEST_DEBUG: "0"
+      CARGO_PROFILE_DEV_DEBUG: "0"
+      CARGO_INCREMENTAL: "0"
+    steps:
+      - run: apt-get update && apt-get install -y --no-install-recommends ca-certificates curl git build-essential pkg-config libssl-dev libwebkit2gtk-4.1-dev libayatana-appindicator3-dev librsvg2-dev patchelf python3
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - name: Configure Git for verified checkout
+        run: |
+          test -n "$GITHUB_WORKSPACE"
+          test "$(pwd -P)" = "$(realpath "$GITHUB_WORKSPACE")"
+          test -d "$GITHUB_WORKSPACE/.git"
+          git config --global --add safe.directory "$GITHUB_WORKSPACE"
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: swatinem/rust-cache@v2
+        with:
+          workspaces: "./src-tauri -> target"
+      - run: npm ci
+      - run: npm run build
+      - name: Build native scratch test
+        run: cargo test --locked --manifest-path src-tauri/Cargo.toml --test linux_p4_scratch --no-run --message-format=json > /tmp/sugs-native-build.jsonl
+      - name: Download verified official P4 tools
+        run: |
+          mkdir -p /tmp/p4-scratch-tools
+          cd /tmp/p4-scratch-tools
+          curl -fsSL --retry 2 https://cdist2.perforce.com/perforce/r25.2/bin.linux26x86_64/p4 -o p4
+          curl -fsSL --retry 2 https://cdist2.perforce.com/perforce/r25.2/bin.linux26x86_64/p4d -o p4d
+          printf '%s\n' '8fdaee81e28b5a46e0c241acd97ddeceea388af374cadd57221c2e01b4cb0489  p4' '75b2ddeb99c6b5658f9ec15b1f4b350a1e4a52df604a2b7058db046024d32a61  p4d' | sha256sum --check
+          chmod +x p4 p4d
+      - name: Execute real P4 recovery regression
+        run: |
+          lab=$(bash src-tauri/tests/prepare_linux_p4_scratch.sh /tmp/p4-scratch-tools)
+          test "$(cat "$lab/SCRATCH-MARKER")" = simpleugs-scratch-only
+          binary=$(python3 - <<'PY'
+          import json
+          with open('/tmp/sugs-native-build.jsonl') as stream:
+              for line in stream:
+                  record=json.loads(line)
+                  if record.get('reason')=='compiler-artifact' and record.get('target',{}).get('name')=='linux_p4_scratch' and record.get('executable'):
+                      print(record['executable'])
+          PY
+          )
+          test -x "$binary"
+          env -i HOME="$lab/home" PATH="/tmp/p4-scratch-tools:/usr/bin:/bin" P4CONFIG=.p4config P4CHARSET=utf8 P4TICKETS="$lab/tickets" P4TRUST="$lab/trust" SUGS_P4_TEST_ROOT="$lab" "$binary" --ignored --nocapture

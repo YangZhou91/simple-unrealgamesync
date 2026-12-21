@@ -1,22 +1,23 @@
-//! Resolve literal, workspace-local P4 file specs without widening an exclusion.
+//! Resolve literal P4 file specs without widening an exclusion.
 use std::{fs, path::Path};
 
-fn compare(s: &str) -> String {
+pub(crate) fn compare(s: &str) -> String {
     let s = s.replace('\\', "/");
     if cfg!(windows) { s.to_lowercase() } else { s }
 }
 
-fn safe_relative(s: &str) -> Option<String> {
+pub(crate) fn safe_relative(s: &str) -> Option<String> {
     let s = s.replace('\\', "/");
-    if s.is_empty() || s.contains(':') || s.split('/').any(|x| x.is_empty() || x=="." || x==".." || x=="...") {
+    if s.is_empty() || s.chars().any(char::is_control) || s.contains(':') || s.split('/').any(|x| x.is_empty() || x=="." || x==".." || x=="...") {
         None
     } else { Some(s) }
 }
 
-fn literal(s: &str, dir: bool) -> Option<String> {
+pub(crate) fn literal(s: &str, dir: bool) -> Option<String> {
     if s.split('/').any(|x| x.contains("...")) { return None; }
     let mut out = s.replace('%', "%25").replace('@', "%40").replace('#', "%23").replace('*', "%2A");
     if dir { out.push_str("/..."); }
+    if out.starts_with('-') { out.insert_str(0, "./"); }
     Some(out)
 }
 
@@ -85,9 +86,46 @@ pub fn resolve_paths(root:&str, project:&str, exclusions:&[String], workspace_sc
     if exclusions.is_empty()&&!workspace_scope {return vec!["//...".into()];}
     resolve_inner(Path::new(root),project,exclusions,workspace_scope).unwrap_or_default()
 }
+/// Verify a server-reported local path is within this exact workspace and
+/// under the immediate parent being enumerated. Never infer a depot mapping
+/// from path spelling or from what happens to exist on disk.
+pub(crate) fn mapped_child(root: &str, parent: &str, local: &str, directory: bool) -> Option<String> {
+    let root = root.replace('\\', "/");
+    let root = root.trim_end_matches('/');
+    let local = local.replace('\\', "/");
+    let local = if directory { local.strip_suffix("/...")? } else { &local };
+    let prefix = format!("{root}/{parent}/");
+    let comparable = compare(local);
+    let expected = compare(&prefix);
+    if !comparable.starts_with(&expected) { return None; }
+    // Split by path components (not lowercase byte length on Windows).
+    let tail = local.split('/').skip(prefix.trim_end_matches('/').split('/').count()).collect::<Vec<_>>().join("/");
+    if tail.contains('/') || safe_relative(&tail).is_none() { return None; }
+    Some(format!("{parent}/{tail}"))
+}
+
+/// Return inclusion state of a mapped subtree or exact file.
+pub(crate) fn excluded_or_split(path: &str, exclusions: &[String]) -> (bool, bool) {
+    let key = compare(path);
+    let excluded = exclusions.iter().any(|e| key == compare(e) || key.starts_with(&format!("{}/", compare(e))));
+    let split = exclusions.iter().any(|e| compare(e).starts_with(&format!("{key}/")));
+    (excluded, split)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn server_mapped_children_and_nested_exclusion_boundaries() {
+        assert_eq!(mapped_child("/scratch/client A", "Game", "/scratch/client A/Game/Map@1/...", true), Some("Game/Map@1".into()));
+        assert!(mapped_child("/scratch/client A", "Game", "/scratch/client B/Game/Map/...", true).is_none());
+        assert!(mapped_child("/scratch/client A", "Game", "/scratch/client A/Game/Deep/Map/...", true).is_none());
+        assert!(mapped_child("/scratch/client A", "Game", "/scratch/client A/Game/../...", true).is_none());
+        let ex=vec!["Game/Content/Skip".into()];
+        assert_eq!(excluded_or_split("Game/Content", &ex), (false,true));
+        assert_eq!(excluded_or_split("Game/Content/Skip/Asset", &ex), (true,false));
+        assert_eq!(excluded_or_split("Game/Content/SkipBackup", &ex), (false,false));
+    }
     #[test]
     fn exact_files_nested_scopes_and_case() {
         let root=std::env::temp_dir().join(format!("sugs-recovered-paths-{}",std::process::id()));
