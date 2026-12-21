@@ -5,6 +5,7 @@ import { I18nProvider, makeT } from "@/lib/i18n";
 import type { Update } from "@tauri-apps/plugin-updater";
 
 const hoisted = vi.hoisted(() => ({
+  platformMock: vi.fn(() => "windows"),
   askMock: vi.fn(async () => false),
   checkMock: vi.fn(async () => null),
   loadUpdaterSettingsMock: vi.fn(async () => ({
@@ -14,6 +15,7 @@ const hoisted = vi.hoisted(() => ({
   invokeMock: vi.fn(() => Promise.resolve()),
 }));
 
+vi.mock("@tauri-apps/plugin-os", () => ({ platform: hoisted.platformMock }));
 vi.mock("@tauri-apps/plugin-dialog", () => ({
   ask: hoisted.askMock,
 }));
@@ -43,6 +45,7 @@ const fakeUpdate = {
 
 describe("useUpdater ask() locale chrome", () => {
   beforeEach(() => {
+    hoisted.platformMock.mockReturnValue("windows");
     hoisted.askMock.mockClear();
     hoisted.askMock.mockResolvedValue(false);
     hoisted.checkMock.mockClear();
@@ -71,5 +74,19 @@ describe("useUpdater ask() locale chrome", () => {
   it("does not call ask on hook mount before downloadAndInstall", () => {
     renderHook(() => useUpdater(), { wrapper });
     expect(hoisted.askMock).not.toHaveBeenCalled();
+  });
+});
+
+describe("manual native updater", () => {
+  it("Linux does not check or install",async()=>{
+    hoisted.platformMock.mockReturnValue("linux");hoisted.checkMock.mockClear();hoisted.askMock.mockClear();
+    const {result}=renderHook(()=>useUpdater(),{wrapper});
+    await act(async()=>{await result.current.checkAndInstall();await result.current.downloadAndInstall(fakeUpdate);});
+    expect(result.current.info.state).toBe("unsupported");expect(hoisted.checkMock).not.toHaveBeenCalled();expect(hoisted.askMock).not.toHaveBeenCalled();
+  });
+  it("unknown platform fails closed",async()=>{
+    hoisted.platformMock.mockImplementationOnce(()=>{throw new Error("no OS");});hoisted.checkMock.mockClear();
+    const {result}=renderHook(()=>useUpdater(),{wrapper});await act(async()=>{await result.current.checkForUpdate()});
+    expect(result.current.info.state).toBe("unsupported");expect(hoisted.checkMock).not.toHaveBeenCalled();
   });
 });

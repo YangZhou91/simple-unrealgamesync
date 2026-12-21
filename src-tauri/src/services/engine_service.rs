@@ -23,6 +23,7 @@
 //! spawns `dotnet.exe` server processes that inherit the pipe handles and stay
 //! alive indefinitely — awaiting the reader tasks would hang forever.
 
+use crate::services::platform::{project_script, project_command};
 use crate::error::AppError;
 use crate::models::{SyncEvent, WorkspaceConfig};
 use crate::services::operation_lock::{Operation, OperationLock};
@@ -34,8 +35,6 @@ use std::sync::Arc;
 use tauri_plugin_log::log::{error, info, warn};
 use tokio_util::sync::CancellationToken;
 
-#[cfg(target_os = "windows")]
-const CREATE_NO_WINDOW: u32 = 0x08000000;
 
 /// D-03: the three outcomes the genProject step can take, decided from the two
 /// facts available at that point.
@@ -229,9 +228,9 @@ impl EngineService {
         // genProject step (D-03). Derive the shared bat path, decide the outcome
         // from the two facts available, and dispatch.
         let root = Path::new(&workspace.root_path);
-        let bat_path = root.join("UnrealEngine/GenerateProjectFiles.bat");
+        let bat_path = project_script(root);
 
-        let outcome = gen_project_outcome(bat_path.exists(), cancel_token.is_cancelled());
+        let outcome = gen_project_outcome(bat_path.is_file(), cancel_token.is_cancelled());
         match outcome {
             // A cancel that landed between `SyncCompleted` and this spawn: skip
             // genProject entirely. `SyncCompleted` is already the single terminal
@@ -247,7 +246,7 @@ impl EngineService {
             // emitted on this path — the pair the frontend recognizes is exactly
             // `SyncCompleted` then `SyncFailed{step:"genProject"}`.
             GenOutcome::FatalMissingBat => {
-                error!("[genProject] bat file not found: {}", bat_path.display());
+                error!("[genProject] project generation script not found: {}", bat_path.display());
                 let _ = channel.send(SyncEvent::SyncFailed {
                     step: "genProject".to_string(),
                     error: AppError::CommandFailed {
@@ -288,10 +287,10 @@ impl EngineService {
         });
 
         let root = Path::new(&workspace.root_path);
-        let bat_path = root.join("UnrealEngine/GenerateProjectFiles.bat");
+        let bat_path = project_script(root);
         let work_dir = root.join("UnrealEngine");
         info!(
-            "[genProject] bat_path={}, work_dir={}",
+            "[genProject] script_path={}, work_dir={}",
             bat_path.display(),
             work_dir.display()
         );
@@ -301,13 +300,11 @@ impl EngineService {
         // `UnrealEngine/` sibling. The bat path is passed as a single `args`
         // element, never interpolated into a shell string, so no user-controlled
         // token reaches the interpreter's command line.
-        let mut child = tokio::process::Command::new("cmd")
-            .args(["/C", &bat_path.to_string_lossy()])
+        let mut child = project_command(&bat_path)
             .current_dir(&work_dir)
             .stdin(std::process::Stdio::null())
             .stdout(std::process::Stdio::piped())
             .stderr(std::process::Stdio::piped())
-            .creation_flags(CREATE_NO_WINDOW)
             .spawn()
             .map_err(AppError::ProcessSpawn)?;
 

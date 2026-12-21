@@ -1,10 +1,11 @@
 import { useState, useEffect, useCallback } from "react";
 import { check, type Update } from "@tauri-apps/plugin-updater";
 import { ask } from "@tauri-apps/plugin-dialog";
+import { platform } from "@tauri-apps/plugin-os";
 import { loadUpdaterSettings } from "@/lib/updaterSettings";
 import { useT } from "@/lib/i18n";
 
-export type UpdaterState = "idle" | "checking" | "available" | "downloading" | "done" | "error";
+export type UpdaterState = "unsupported" | "idle" | "checking" | "available" | "downloading" | "done" | "error";
 
 export interface UpdaterInfo {
   state: UpdaterState;
@@ -14,10 +15,14 @@ export interface UpdaterInfo {
   error: string | null;
 }
 
+function supportsNativeUpdater(): boolean {
+  try { return platform() === "windows"; } catch { return false; }
+}
 export function useUpdater() {
   const { t } = useT();
+  const [supported] = useState(supportsNativeUpdater);
   const [info, setInfo] = useState<UpdaterInfo>({
-    state: "idle",
+    state: supported ? "idle" : "unsupported",
     version: null,
     downloadedBytes: 0,
     totalBytes: null,
@@ -37,6 +42,7 @@ export function useUpdater() {
   // for the subsequent downloadAndInstall(). Do NOT also pass proxy to
   // downloadAndInstall (DownloadOptions has no proxy field).
   const checkForUpdate = useCallback(async () => {
+    if (!supported) return;
     setInfo((p) => ({ ...p, state: "checking", error: null }));
     try {
       const settings = await loadUpdaterSettings();
@@ -55,9 +61,10 @@ export function useUpdater() {
         error: String(e),
       }));
     }
-  }, []);
+  }, [supported]);
 
   const downloadAndInstall = useCallback(async (update: Update) => {
+    if (!supported) return;
     const confirmed = await ask(
       t("layout.updater.askBody", { version: update.version }),
       {
@@ -91,7 +98,7 @@ export function useUpdater() {
     } catch (e) {
       setInfo((p) => ({ ...p, state: "error", error: String(e) }));
     }
-  }, [t]);
+  }, [t, supported]);
 
   const checkAndInstall = useCallback(async () => {
     const update = await checkForUpdate();
@@ -106,6 +113,7 @@ export function useUpdater() {
   // through the configured proxy. The settings load is naturally serialized
   // ahead of `check` — no separate pre-load step needed.
   useEffect(() => {
+    if (!supported) return;
     const t = setTimeout(() => {
       checkForUpdate().then((update) => {
         if (update) {
@@ -114,7 +122,7 @@ export function useUpdater() {
       });
     }, 3000);
     return () => clearTimeout(t);
-  }, [checkForUpdate]);
+  }, [checkForUpdate, supported]);
 
   return { info, checkAndInstall, downloadAndInstall, checkForUpdate };
 }

@@ -1,3 +1,4 @@
+use crate::services::platform::{background_command, project_script, project_command};
 use crate::error::AppError;
 use crate::models::{SyncEvent, WorkspaceConfig};
 use crate::services::operation_lock::{Operation, OperationLock};
@@ -10,12 +11,6 @@ use tauri_plugin_log::log::{error, info, warn};
 use crate::utils::log::{render_cancelled_line, render_exited_line, scope_run_with, RUN_ID};
 use tokio::io::{AsyncBufReadExt, BufReader};
 use tokio_util::sync::CancellationToken;
-
-#[cfg(target_os = "windows")]
-use std::os::windows::process::CommandExt as _;
-
-#[cfg(target_os = "windows")]
-const CREATE_NO_WINDOW: u32 = 0x08000000;
 
 #[derive(Serialize, Clone)]
 pub struct GitStatusInfo {
@@ -58,6 +53,7 @@ impl std::fmt::Debug for GitStatusInfo {
 }
 
 pub struct GitService {
+    program: std::path::PathBuf,
     process_manager: Arc<ProcessManager>,
     lock: Arc<OperationLock>,
 }
@@ -65,9 +61,15 @@ pub struct GitService {
 impl GitService {
     pub fn new(process_manager: Arc<ProcessManager>, lock: Arc<OperationLock>) -> Self {
         Self {
+            program: std::path::PathBuf::from("git"),
             process_manager,
             lock,
         }
+    }
+
+    #[cfg(feature="functional-test")]
+    pub fn with_test_program(process_manager:Arc<ProcessManager>,lock:Arc<OperationLock>,program:std::path::PathBuf)->Self {
+        assert!(program.is_absolute());Self{program,..Self::new(process_manager,lock)}
     }
 
     pub async fn pull(
@@ -122,35 +124,25 @@ impl GitService {
             description: "Saving local changes…".to_string(),
             sub_step: Some("stash".to_string()),
         });
-        let stash_result = run_git(&ue_path, &["stash", "--include-untracked"]).await;
-        let had_stash = match stash_result {
-            Ok(output) if output.status.success() => {
-                let stdout = String::from_utf8_lossy(&output.stdout).trim().to_string();
-                // "No local changes to save" means nothing was stashed
-                let did_stash = !stdout.contains("No local changes to save");
-                if did_stash {
-                    let _ = channel.send(SyncEvent::LogLine {
-                        line: "Local changes stashed".to_string(),
-                        stream: "stdout".to_string(),
-                    });
-                }
-                did_stash
-            }
-            Ok(_) => {
-                // Stash command returned non-zero (not fatal)
-                let _ = channel.send(SyncEvent::LogLine {
-                    line: "Warning: git stash skipped (non-zero exit)".to_string(),
-                    stream: "stderr".to_string(),
-                });
-                false
-            }
-            Err(e) => {
-                // Spawn failure — not fatal for stash step
-                let _ = channel.send(SyncEvent::LogLine {
-                    line: format!("Warning: git stash skipped ({})", e),
-                    stream: "stderr".to_string(),
-                });
-                false
+        let stash_result = run_git(&self.program, &ue_path, &["stash", "--include-untracked"]).await;
+        let stash_outcome:Result<bool,AppError>=match stash_result {
+            Ok(output) if output.status.success()=>{
+                let stdout=String::from_utf8_lossy(&output.stdout);
+                if stdout.contains("No local changes to save"){Ok(false)}
+                else if stdout.contains("Saved working directory"){
+                    let _=channel.send(SyncEvent::LogLine{line:"Local changes stashed".into(),stream:"stdout".into()});Ok(true)
+                } else {Err(AppError::Process("git stash returned an unrecognized result. Pull was not started; review git status and stash list.".into()))}
+            },
+            Ok(output)=>Err(AppError::Process(format!("git stash failed; pull was not started. Review local changes before retrying. Exit {:?}: {}",output.status.code(),String::from_utf8_lossy(&output.stderr).trim()))),
+            Err(e)=>Err(AppError::Process(format!("git stash failed; pull was not started. {e}")))
+        };
+        let had_stash=match stash_outcome{
+            Ok(v)=>v,
+            Err(error)=>{
+                self.process_manager.clear_tracked().await;
+                let _=channel.send(SyncEvent::StepCompleted{step:"gitPull".into(),success:false});
+                let _=channel.send(SyncEvent::SyncFailed{step:"gitPull".into(),error:error.to_string()});
+                return Err(error);
             }
         };
 
@@ -162,13 +154,13 @@ impl GitService {
             description: "Preparing download…".to_string(),
             sub_step: Some("preNetwork".to_string()),
         });
-        let mut child = tokio::process::Command::new("git")
+        let mut child = background_command(&self.program)
             .args(git_pull_args())
+            .env("LC_ALL","C").env("LANG","C")
             .current_dir(&ue_path)
             .stdin(std::process::Stdio::null())
             .stdout(std::process::Stdio::piped())
             .stderr(std::process::Stdio::piped())
-            .creation_flags(CREATE_NO_WINDOW)
             .spawn()
             .map_err(AppError::ProcessSpawn)?;
 
@@ -365,7 +357,11 @@ impl GitService {
         // Handle cancellation
         if cancel_token.is_cancelled() {
             if had_stash {
-                let _ = restore_stash(&ue_path, channel).await;
+                if let Err(error)=restore_stash(&self.program,&ue_path,channel).await {
+                    let _=channel.send(SyncEvent::StepCompleted{step:"gitPull".into(),success:false});
+                    let _=channel.send(SyncEvent::SyncFailed{step:"gitPull".into(),error:format!("Local changes need recovery: {error}. Review git status and stash list before retrying.")});
+                    return Err(error);
+                }
             }
             // INSTR-09 / D-09: process.cancelled — the distinct cancel signal
             // INSTR-09 names; the post-hoc check fires AFTER the exited line
@@ -387,7 +383,11 @@ impl GitService {
         // Handle failure
         if !status.success() {
             if had_stash {
-                let _ = restore_stash(&ue_path, channel).await;
+                if let Err(error)=restore_stash(&self.program,&ue_path,channel).await {
+                    let _=channel.send(SyncEvent::StepCompleted{step:"gitPull".into(),success:false});
+                    let _=channel.send(SyncEvent::SyncFailed{step:"gitPull".into(),error:format!("Local changes need recovery: {error}. Review git status and stash list before retrying.")});
+                    return Err(error);
+                }
             }
             let _ = channel.send(SyncEvent::StepCompleted {
                 step: "gitPull".to_string(),
@@ -396,9 +396,7 @@ impl GitService {
             let _ = channel.send(SyncEvent::SyncFailed {
                 step: "gitPull".to_string(),
                 error: format!(
-                    "git pull failed (exit code {}) — --ff-only refused to merge because local has diverged from origin. \
-                     Likely cause: local commits not on origin. \
-                     Manually reconcile (git rebase origin/<branch> or git reset --hard origin/<branch>) in the UnrealEngine repo, then retry the sync.",
+                    "git pull failed (exit code {}). Review Git output to distinguish network, authentication, or fast-forward/divergence errors before retrying.",
                     status
                         .code()
                         .map(|c| c.to_string())
@@ -413,7 +411,7 @@ impl GitService {
 
         // Step 3: git stash pop to restore local changes (if we stashed)
         if had_stash {
-            if let Err(e) = restore_stash(&ue_path, channel).await {
+            if let Err(e) = restore_stash(&self.program, &ue_path, channel).await {
                 let _ = channel.send(SyncEvent::StepCompleted {
                     step: "gitPull".to_string(),
                     success: false,
@@ -462,7 +460,7 @@ impl GitService {
         }
 
         // Get branch name: git rev-parse --abbrev-ref HEAD
-        let branch_output = run_git(&ue_path, &["rev-parse", "--abbrev-ref", "HEAD"]).await;
+        let branch_output = run_git(&self.program, &ue_path, &["rev-parse", "--abbrev-ref", "HEAD"]).await;
         let branch = match branch_output {
             Ok(output) => String::from_utf8_lossy(&output.stdout).trim().to_string(),
             Err(_) => String::new(),
@@ -478,14 +476,14 @@ impl GitService {
         // quick-260724-tgj: current commit short hash. One extra run_git spawn
         // (30s timeout already enforced by run_git). On failure → empty string,
         // same fallback `branch` uses on Err.
-        let short_hash_output = run_git(&ue_path, &["rev-parse", "--short", "HEAD"]).await;
+        let short_hash_output = run_git(&self.program, &ue_path, &["rev-parse", "--short", "HEAD"]).await;
         let short_hash = match short_hash_output {
             Ok(o) => String::from_utf8_lossy(&o.stdout).trim().to_string(),
             Err(_) => String::new(),
         };
 
         // Get remote name: git remote (needed for ahead/behind calculation)
-        let remote_output = run_git(&ue_path, &["remote"]).await;
+        let remote_output = run_git(&self.program, &ue_path, &["remote"]).await;
         // Take first remote (usually "origin")
         let remote = match remote_output {
             Ok(output) => String::from_utf8_lossy(&output.stdout)
@@ -501,7 +499,7 @@ impl GitService {
         // Without this, the locally cached remote tracking branch is stale
         // and behind will always show 0 even when the remote has new commits.
         if !remote.is_empty() {
-            let _ = run_git(&ue_path, &["fetch", &remote]).await;
+            let _ = run_git(&self.program, &ue_path, &["fetch", &remote]).await;
         }
 
         // Get ahead/behind: git rev-list --left-right --count HEAD...{remote}/{branch}
@@ -509,6 +507,7 @@ impl GitService {
         let (ahead, behind) = if !remote.is_empty() && !branch.is_empty() {
             let upstream = format!("{}/{}", remote, branch);
             let ab_output = run_git(
+                &self.program,
                 &ue_path,
                 &[
                     "rev-list",
@@ -556,34 +555,32 @@ impl GitService {
         });
 
         let root = Path::new(&workspace.root_path);
-        let bat_path = root.join("UnrealEngine/GenerateProjectFiles.bat");
+        let bat_path = project_script(root);
         let work_dir = root.join("UnrealEngine");
         info!(
-            "[gitPull/genProject] bat_path={}, work_dir={}",
+            "[gitPull/genProject] script_path={}, work_dir={}",
             bat_path.display(),
             work_dir.display()
         );
 
-        if !bat_path.exists() {
+        if !bat_path.is_file() {
             warn!(
-                "[gitPull/genProject] bat file not found: {}, skipping",
+                "[gitPull/genProject] project generation script not found: {}, skipping",
                 bat_path.display()
             );
             let _ = channel.send(SyncEvent::LogLine {
-                line: "GenerateProjectFiles.bat not found, skipping".to_string(),
+                line: format!("{} not found, skipping", crate::services::platform::PROJECT_SCRIPT_NAME),
                 stream: "stderr".to_string(),
             });
             // Not fatal — git pull still succeeded
             return Ok(());
         }
 
-        let mut child = tokio::process::Command::new("cmd")
-            .args(["/C", &bat_path.to_string_lossy()])
+        let mut child = project_command(&bat_path)
             .current_dir(&work_dir)
             .stdin(std::process::Stdio::null())
             .stdout(std::process::Stdio::piped())
             .stderr(std::process::Stdio::piped())
-            .creation_flags(CREATE_NO_WINDOW)
             .spawn()
             .map_err(AppError::ProcessSpawn)?;
 
@@ -602,7 +599,8 @@ impl GitService {
         // local so the borrow outlives the format!() expression statement.
         {
             let line = format!(
-                "cmd /C {} (cwd={})",
+                "{} {} (cwd={})",
+                crate::services::platform::project_command_label(),
                 bat_path.to_string_lossy(),
                 work_dir.to_string_lossy()
             );
@@ -859,7 +857,7 @@ fn git_pull_args() -> [&'static str; 3] {
 }
 
 /// Restore stashed changes via `git stash pop`, logging result to channel
-async fn restore_stash(ue_path: &Path, channel: &CountingChannel) -> Result<(), AppError> {
+async fn restore_stash(program: &Path, ue_path: &Path, channel: &CountingChannel) -> Result<(), AppError> {
     // Phase 15 D-03: sub-step label for the no-% restore phase. Emitted as the
     // FIRST statement so ALL 3 call sites (cancel / cancel / success) get the
     // label uniformly without each call site needing its own emit (DRY).
@@ -872,7 +870,7 @@ async fn restore_stash(ue_path: &Path, channel: &CountingChannel) -> Result<(), 
         line: "Restoring stashed changes...".to_string(),
         stream: "stdout".to_string(),
     });
-    match run_git(ue_path, &["stash", "pop"]).await {
+    match run_git(program, ue_path, &["stash", "pop"]).await {
         Ok(output) if output.status.success() => {
             let _ = channel.send(SyncEvent::LogLine {
                 line: "Stashed changes restored".to_string(),
@@ -911,12 +909,11 @@ async fn restore_stash(ue_path: &Path, channel: &CountingChannel) -> Result<(), 
 /// Run a git command and return output, propagating spawn failures as errors.
 /// stdin is set to null to prevent hangs when git prompts for credentials.
 /// A 30s timeout prevents indefinite blocking on network issues.
-async fn run_git(dir: &Path, args: &[&str]) -> Result<std::process::Output, AppError> {
-    let mut cmd = tokio::process::Command::new("git");
-    cmd.args(args)
+async fn run_git(program: &Path, dir: &Path, args: &[&str]) -> Result<std::process::Output, AppError> {
+    let mut cmd = background_command(program);
+    cmd.args(args).env("LC_ALL","C").env("LANG","C")
         .current_dir(dir)
-        .stdin(std::process::Stdio::null())
-        .creation_flags(CREATE_NO_WINDOW);
+        .stdin(std::process::Stdio::null()).kill_on_drop(true);
 
     let result = tokio::time::timeout(std::time::Duration::from_secs(30), cmd.output())
         .await

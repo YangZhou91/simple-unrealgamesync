@@ -1,26 +1,13 @@
 use crate::error::AppError;
-use tauri_plugin_log::log::warn;
-use tokio::process::Command;
+use crate::services::platform::{self, TrackedProcess};
+#[cfg(target_os = "windows")]
+use crate::services::platform::background_command;
 use tokio::sync::Mutex;
 use tokio_util::sync::CancellationToken;
 
-#[cfg(target_os = "windows")]
-use std::os::windows::process::CommandExt;
-
-#[cfg(target_os = "windows")]
-const CREATE_NO_WINDOW: u32 = 0x08000000;
-
-#[cfg(target_os = "windows")]
-fn command_no_window(cmd: &mut Command) {
-    cmd.creation_flags(CREATE_NO_WINDOW);
-}
-
-#[cfg(not(target_os = "windows"))]
-fn command_no_window(_cmd: &mut Command) {}
-
 pub struct ProcessManager {
     active_cancel: Mutex<Option<CancellationToken>>,
-    active_pids: Mutex<Vec<u32>>,
+    active_pids: Mutex<Vec<TrackedProcess>>,
 }
 
 impl ProcessManager {
@@ -31,9 +18,9 @@ impl ProcessManager {
         }
     }
 
+    #[cfg(target_os = "windows")]
     pub async fn is_process_running(&self, name: &str) -> Result<bool, AppError> {
-        let mut cmd = Command::new("tasklist");
-        command_no_window(&mut cmd);
+        let mut cmd = background_command("tasklist");
         let output = cmd
             .args(["/FI", &format!("IMAGENAME eq {}", name), "/NH"])
             .output()
@@ -44,9 +31,9 @@ impl ProcessManager {
         Ok(stdout.contains(name))
     }
 
+    #[cfg(target_os = "windows")]
     pub async fn kill_process(&self, name: &str) -> Result<(), AppError> {
-        let mut cmd = Command::new("taskkill");
-        command_no_window(&mut cmd);
+        let mut cmd = background_command("taskkill");
         let output = cmd
             .args(["/F", "/IM", name])
             .output()
@@ -66,30 +53,14 @@ impl ProcessManager {
     }
 
     pub async fn kill_all_tracked(&self) -> Result<(), AppError> {
-        let mut pids = self.active_pids.lock().await;
-        let pids_to_kill: Vec<u32> = pids.drain(..).collect();
-
-        for pid in pids_to_kill {
-            let mut cmd = Command::new("taskkill");
-            command_no_window(&mut cmd);
-            let output = cmd
-                .args(["/F", "/T", "/PID", &pid.to_string()])
-                .output()
-                .await
-                .map_err(AppError::ProcessSpawn)?;
-
-            if !output.status.success() {
-                let stderr = String::from_utf8_lossy(&output.stderr);
-                warn!("taskkill /F /T /PID {} failed: {}", pid, stderr.trim());
-            }
-        }
+        let result = self.terminate_tracked().await;
 
         let mut cancel = self.active_cancel.lock().await;
         if let Some(token) = cancel.take() {
             token.cancel();
         }
 
-        Ok(())
+        result
     }
 
     pub async fn stop_all(&self) -> Result<(), AppError> {
@@ -101,24 +72,24 @@ impl ProcessManager {
             }
         }
 
-        // Kill tracked PIDs (cmd.exe children, etc.)
-        let mut pids = self.active_pids.lock().await;
-        let pids_to_kill: Vec<u32> = pids.drain(..).collect();
-        for pid in pids_to_kill {
-            let mut cmd = Command::new("taskkill");
-            command_no_window(&mut cmd);
-            let output = cmd
-                .args(["/F", "/T", "/PID", &pid.to_string()])
-                .output()
-                .await
-                .map_err(AppError::ProcessSpawn)?;
-            if !output.status.success() {
-                let stderr = String::from_utf8_lossy(&output.stderr);
-                warn!("taskkill /F /T /PID {} failed: {}", pid, stderr.trim());
+        self.terminate_tracked().await
+    }
+
+    async fn terminate_tracked(&self) -> Result<(), AppError> {
+        let pids = std::mem::take(&mut *self.active_pids.lock().await);
+        let mut first_error = None;
+        for process in pids {
+            if let Err(error) = platform::kill_tracked(process).await {
+                // Continue terminating the other owned groups, then surface the failure.
+                if first_error.is_none() {
+                    first_error = Some(error);
+                }
             }
         }
-
-        Ok(())
+        match first_error {
+            Some(error) => Err(AppError::ProcessSpawn(error)),
+            None => Ok(()),
+        }
     }
 
     pub async fn set_cancel_token(&self, token: CancellationToken) {
@@ -128,7 +99,7 @@ impl ProcessManager {
 
     pub async fn track_pid(&self, pid: u32) {
         let mut pids = self.active_pids.lock().await;
-        pids.push(pid);
+        pids.push(TrackedProcess::capture(pid));
     }
 
     pub async fn clear_tracked(&self) {
@@ -151,7 +122,7 @@ mod tests {
 
         {
             let pids = pm.active_pids.lock().await;
-            assert_eq!(vec![1234u32, 5678u32], *pids);
+            assert_eq!(vec![1234u32, 5678u32], pids.iter().map(|p| p.pid).collect::<Vec<_>>());
         }
 
         pm.clear_tracked().await;

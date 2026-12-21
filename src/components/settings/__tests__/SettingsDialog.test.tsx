@@ -1087,3 +1087,12 @@ describe("extractPort", () => {
     expect(extractPort("host:7897")).toBe("7897");
   });
 });
+
+describe("manual package update mode",()=>{
+  it("disables updater proxy actions",async()=>{
+    await act(async()=>{renderWithI18n(<SettingsDialog open={true} onOpenChange={()=>{}} workspace={mockWorkspace} onSave={async()=>{}} updaterSupported={false}/>);});
+    activateAppTab();
+    expect(screen.getByText(tEn("settings.network.manualUpdate"))).toBeDefined();
+    expect(screen.getByRole("button",{name:tEn("settings.network.test")})).toBeDisabled();
+  });
+});

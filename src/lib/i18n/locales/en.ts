@@ -63,6 +63,7 @@ const en = {
 
   // ---- Phase 20: IdlePanel ----
   "sync.idle.ready": "Ready to sync",
+  "sync.behind.failed": "Perforce check failed; sync status unknown",
   "sync.behind.checking": "Checking Perforce for updates…",
   "sync.behind.one": "{n} file is newer in Perforce",
   "sync.behind.other": "{n} files are newer in Perforce",
@@ -106,6 +107,7 @@ const en = {
   "sync.running.title": "Syncing project",
   "sync.running.targetHead": "Syncing latest revision · HEAD",
   "sync.progress.p4.title": "Syncing project content",
+  "sync.progress.diskEstimate": "Estimated disk writes: {value}",
   "sync.progress.filesLabel": "File progress",
   "sync.log.title": "Sync output",
 
@@ -182,7 +184,7 @@ const en = {
   "workspace.form.name": "Name",
   "workspace.form.namePlaceholder": "My Workspace",
   "workspace.form.rootPath": "Root Path",
-  "workspace.form.rootPathPlaceholder": "E:\\UnrealProject",
+  "workspace.form.rootPathPlaceholder": "UnrealProject root folder",
   "workspace.form.browse": "Browse Folder",
   "workspace.form.projectDir": "Project Directory",
   "workspace.form.projectDirPlaceholder": "MyGame",
@@ -209,6 +211,10 @@ const en = {
   "workspace.sidebar.settingsAria": "Settings",
   "workspace.sidebar.title": "Workspaces",
   "workspace.sidebar.add": "Add Workspace",
+  "workspace.sidebar.perforceUnavailable": "Perforce unavailable",
+  "workspace.sidebar.perforceChecking": "Checking Perforce",
+  "workspace.sidebar.perforceUnknown": "Perforce not checked",
+  "workspace.sidebar.unverifiedAria": "Connection unverified",
   "workspace.sidebar.perforceReady": "Perforce ready",
   "workspace.sidebar.connectedAria": "Connected",
 
@@ -264,8 +270,8 @@ const en = {
   "settings.description.workspace": "Configure sync options for {name}",
   "settings.startup.title": "Startup",
   "settings.startup.description":
-    "Starts hidden to the tray on the next Windows login. Enable this from the installed app so Startup points at the release exe.",
-  "settings.startup.launch": "Launch at Windows login",
+    "Starts hidden to the tray on the next desktop login. Enable this from the installed application.",
+  "settings.startup.launch": "Launch at login",
   "settings.startup.error": "✗ {message}",
   "settings.logs.title": "Logs",
   "settings.logs.resolving": "resolving…",
@@ -313,6 +319,9 @@ const en = {
   "layout.changelog.description": "Recent changes included in this build.",
   "layout.changelog.empty": "No git history available",
   "layout.updater.availableTitle": "v{version} available — click to install",
+  "layout.updater.manualDebian": "Manual update",
+  "layout.updater.manualDebianTitle": "Install a new package manually; this platform has no signed auto-update artifact.",
+  "settings.network.manualUpdate": "This platform uses manual package updates. Auto-updater proxy settings are unavailable.",
   "layout.updater.checkAria": "Check for updates",
   "layout.updater.askTitle": "Update Available",
   "layout.updater.askBody":

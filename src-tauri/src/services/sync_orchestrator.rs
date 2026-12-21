@@ -1,3 +1,6 @@
+#[cfg(target_os = "windows")]
+use crate::services::platform::background_command;
+use crate::services::platform::{project_script, project_command};
 use crate::error::AppError;
 use crate::models::{HistoryRecord, SyncEvent, WarningEntry, WorkspaceConfig};
 use crate::services::history::HistoryService;
@@ -13,12 +16,6 @@ use std::sync::Arc;
 use tauri::{AppHandle, Emitter, Manager};
 use tauri_plugin_log::log::{error, info, warn};
 use tokio_util::sync::CancellationToken;
-
-#[cfg(target_os = "windows")]
-use std::os::windows::process::CommandExt as _;
-
-#[cfg(target_os = "windows")]
-const CREATE_NO_WINDOW: u32 = 0x08000000;
 
 /// Payload for sync-state app-level events consumed by the tray manager.
 /// Structured machine fields only (WIRE-03) — the tray composes display
@@ -124,7 +121,7 @@ impl SyncOrchestrator {
         // Step 1: Close UE Editor
         info!("[sync] workspace={}", workspace.name);
         let step = StepScope::new("closeUe");
-        if let Err(e) = self.close_ue(&channel).await {
+        if let Err(e) = self.close_ue(&workspace, &channel).await {
             error!("[sync] step=closeUe failed: {e}");
             step.failed();
             let _ = channel.send(SyncEvent::SyncFailed {
@@ -415,7 +412,7 @@ impl SyncOrchestrator {
 
         // Step 1: Close UE Editor
         let step = StepScope::new("closeUe");
-        if let Err(e) = self.close_ue(&channel).await {
+        if let Err(e) = self.close_ue(&workspace, &channel).await {
             step.failed();
             let _ = channel.send(SyncEvent::SyncFailed {
                 step: "closeUe".to_string(),
@@ -632,7 +629,7 @@ impl SyncOrchestrator {
         match step.as_str() {
             "closeUe" => {
                 let s = StepScope::new("closeUe");
-                match self.close_ue(&channel).await {
+                match self.close_ue(&workspace, &channel).await {
                     Ok(()) => s.done(""),
                     Err(e) => {
                         s.failed();
@@ -722,7 +719,8 @@ impl SyncOrchestrator {
         Ok(())
     }
 
-    async fn close_ue(&self, channel: &CountingChannel) -> Result<(), AppError> {
+    #[cfg(target_os = "windows")]
+    async fn close_ue(&self, _workspace: &WorkspaceConfig, channel: &CountingChannel) -> Result<(), AppError> {
         let _ = channel.send(SyncEvent::StepStarted {
             step: "closeUe".to_string(),
             description: "Checking for UE Editor...".to_string(),
@@ -731,12 +729,11 @@ impl SyncOrchestrator {
 
         // Use tasklist to find any UnrealEditor process (handles all variants).
         // tasklist truncates long names but the PID column is always present.
-        let output = tokio::process::Command::new("tasklist")
+        let output = background_command("tasklist")
             .args(["/NH"])
             .stdin(std::process::Stdio::null())
             .stdout(std::process::Stdio::piped())
             .stderr(std::process::Stdio::null())
-            .creation_flags(CREATE_NO_WINDOW)
             .output()
             .await
             .map_err(AppError::ProcessSpawn)?;
@@ -752,12 +749,11 @@ impl SyncOrchestrator {
                 let name = parts[0];
                 let pid = parts[1];
                 info!("[closeUe] found {name} (PID {pid}), killing...");
-                let kill_output = tokio::process::Command::new("taskkill")
+                let kill_output = background_command("taskkill")
                     .args(["/F", "/T", "/PID", pid])
                     .stdin(std::process::Stdio::null())
                     .stdout(std::process::Stdio::piped())
                     .stderr(std::process::Stdio::null())
-                    .creation_flags(CREATE_NO_WINDOW)
                     .output()
                     .await
                     .map_err(AppError::ProcessSpawn)?;
@@ -776,6 +772,7 @@ impl SyncOrchestrator {
         Ok(())
     }
 
+    #[cfg(target_os = "windows")]
     async fn close_excel(&self, channel: &CountingChannel) -> Result<(), AppError> {
         let _ = channel.send(SyncEvent::StepStarted {
             step: "closeExcel".to_string(),
@@ -786,12 +783,11 @@ impl SyncOrchestrator {
         // Use tasklist to find any EXCEL.EXE process. tasklist prints the image
         // name uppercase as EXCEL.EXE; a case-sensitive contains match is enough
         // (mirrors close_ue's bare contains("UnrealEditor")).
-        let output = tokio::process::Command::new("tasklist")
+        let output = background_command("tasklist")
             .args(["/NH"])
             .stdin(std::process::Stdio::null())
             .stdout(std::process::Stdio::piped())
             .stderr(std::process::Stdio::null())
-            .creation_flags(CREATE_NO_WINDOW)
             .output()
             .await
             .map_err(AppError::ProcessSpawn)?;
@@ -807,12 +803,11 @@ impl SyncOrchestrator {
                 let name = parts[0];
                 let pid = parts[1];
                 info!("[closeExcel] found {name} (PID {pid}), killing...");
-                let kill_output = tokio::process::Command::new("taskkill")
+                let kill_output = background_command("taskkill")
                     .args(["/F", "/T", "/PID", pid])
                     .stdin(std::process::Stdio::null())
                     .stdout(std::process::Stdio::piped())
                     .stderr(std::process::Stdio::null())
-                    .creation_flags(CREATE_NO_WINDOW)
                     .output()
                     .await
                     .map_err(AppError::ProcessSpawn)?;
@@ -828,6 +823,47 @@ impl SyncOrchestrator {
             success: true,
         });
 
+        Ok(())
+    }
+
+    #[cfg(target_os = "linux")]
+    async fn close_ue(&self, workspace: &WorkspaceConfig, channel: &CountingChannel) -> Result<(), AppError> {
+        let _ = channel.send(SyncEvent::StepStarted {
+            step: "closeUe".to_string(),
+            description: "Checking for UE Editor...".to_string(),
+            sub_step: Some("check".to_string()),
+        });
+        // Linux does not force-kill a user's editor (potential unsaved work).
+        // Restrict detection to executables under this selected workspace.
+        if crate::services::platform::workspace_editor_running(Path::new(&workspace.root_path))
+            .map_err(AppError::ProcessSpawn)?
+        {
+            return Err(AppError::Process(
+                "Close the Unreal Editor for this workspace before syncing, then retry.".into()
+            ));
+        }
+        let _ = channel.send(SyncEvent::StepCompleted {
+            step: "closeUe".to_string(),
+            success: true,
+        });
+        Ok(())
+    }
+
+    #[cfg(target_os = "linux")]
+    async fn close_excel(&self, channel: &CountingChannel) -> Result<(), AppError> {
+        let _ = channel.send(SyncEvent::StepStarted {
+            step: "closeExcel".to_string(),
+            description: "Checking for spreadsheet locks...".to_string(),
+            sub_step: Some("check".to_string()),
+        });
+        let _ = channel.send(SyncEvent::LogLine {
+            line: "Automatic Excel termination is Windows-only; close any spreadsheet editing this workspace before syncing.".to_string(),
+            stream: "stdout".to_string(),
+        });
+        let _ = channel.send(SyncEvent::StepCompleted {
+            step: "closeExcel".to_string(),
+            success: true,
+        });
         Ok(())
     }
 
@@ -1109,29 +1145,27 @@ impl SyncOrchestrator {
 
         // GenerateProjectFiles.bat lives in the UnrealEngine/ subdirectory
         let root = Path::new(&workspace.root_path);
-        let bat_path = root.join("UnrealEngine/GenerateProjectFiles.bat");
+        let bat_path = project_script(root);
         let work_dir = root.join("UnrealEngine");
         info!(
-            "[genProject] bat_path={}, work_dir={}",
+            "[genProject] script_path={}, work_dir={}",
             bat_path.display(),
             work_dir.display()
         );
 
-        if !bat_path.exists() {
-            error!("[genProject] bat file not found: {}", bat_path.display());
+        if !bat_path.is_file() {
+            error!("[genProject] project generation script not found: {}", bat_path.display());
             return Err(AppError::CommandFailed {
                 step: "genProject".to_string(),
                 exit_code: None,
             });
         }
 
-        let mut child = tokio::process::Command::new("cmd")
-            .args(["/C", &bat_path.to_string_lossy()])
+        let mut child = project_command(&bat_path)
             .current_dir(&work_dir)
             .stdin(std::process::Stdio::null())
             .stdout(std::process::Stdio::piped())
             .stderr(std::process::Stdio::piped())
-            .creation_flags(CREATE_NO_WINDOW)
             .spawn()
             .map_err(AppError::ProcessSpawn)?;
 

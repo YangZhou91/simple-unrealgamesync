@@ -66,7 +66,7 @@ describe("Sidebar workspace-section dictionary chrome", () => {
     expect(
       screen.getByRole("button", { name: t("workspace.sidebar.add") }),
     ).toBeDefined();
-    expect(screen.getByText(t("workspace.sidebar.perforceReady"))).toBeDefined();
+    expect(screen.getByText(t("workspace.sidebar.perforceUnknown"))).toBeDefined();
     expect(screen.getByText(t("workspace.sidebar.tagline"))).toBeDefined();
   });
 
@@ -80,7 +80,7 @@ describe("Sidebar workspace-section dictionary chrome", () => {
       }),
     ).toHaveLength(2);
     expect(
-      screen.getByLabelText(t("workspace.sidebar.connectedAria")),
+      screen.getByLabelText(t("workspace.sidebar.unverifiedAria")),
     ).toBeDefined();
   });
 
@@ -139,6 +139,13 @@ describe("Sidebar changelog and updater dictionary chrome", () => {
     ).toBeDefined();
   });
 
+  it("shows manual update for unsupported OS",()=>{
+    const t=makeT("en");
+    renderWithI18n(<Sidebar {...baseProps} updaterInfo={{...idleUpdater,state:"unsupported"}} />);
+    expect(screen.getByText(t("layout.updater.manualDebian"))).toBeDefined();
+    expect(screen.queryByRole("button",{name:t("layout.updater.checkAria")})).toBeNull();
+  });
+
   it("keeps brand Simple UGS present", () => {
     renderWithI18n(<Sidebar {...baseProps} />);
 
@@ -169,4 +176,11 @@ describe("Sidebar changelog and updater dictionary chrome", () => {
 
     expect(screen.getByText(tZh("layout.changelog.empty"))).toBeDefined();
   });
+});
+
+it("does not claim a verified connection after the P4 check failed", () => {
+  const t = makeT("en");
+  renderWithI18n(<Sidebar {...baseProps} p4CheckState="failed" />);
+  expect(screen.getByText(t("workspace.sidebar.perforceUnavailable"))).toBeDefined();
+  expect(screen.queryByLabelText(t("workspace.sidebar.connectedAria"))).toBeNull();
 });
