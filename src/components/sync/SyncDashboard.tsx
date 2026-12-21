@@ -51,6 +51,7 @@ interface SyncDashboardProps {
   gitBranchLoading: boolean;
   behindInfo: P4BehindInfo | null;
   behindLoading: boolean;
+  behindFailed?: boolean;
   // Optional with defaults so the existing SyncDashboard test fixture keeps
   // type-checking — App.tsx always threads both at runtime.
   stream?: string | null;
@@ -130,6 +131,7 @@ export function SyncDashboard({
   gitBranchLoading,
   behindInfo,
   behindLoading,
+  behindFailed = false,
   stream = null,
   p4Client = null,
   syncEngine = false,
@@ -249,6 +251,7 @@ export function SyncDashboard({
             gitBranchLoading={gitBranchLoading}
             behindInfo={behindInfo}
             behindLoading={behindLoading}
+            behindFailed={behindFailed}
             stream={stream}
             p4Client={p4Client}
             syncEngine={syncEngine}

@@ -79,7 +79,7 @@ export function ProgressSection({
     : total > 0
       ? t("sync.files.count", { current, total })
       : t("sync.files.noTotal", { current });
-  const pct = total > 0 ? (current / total) * 100 : 0;
+  const pct = total > 0 ? Math.min(99, Math.max(0, (current / total) * 100)) : 0;
 
   // quick-260701-ep7: compute a byte-level bar ONLY during the determinate
   // p4Sync phase when a byte signal is present. Two shapes:
@@ -92,12 +92,12 @@ export function ProgressSection({
   let bytePct: number | null = null;
   if (!indeterminate) {
     if (bytesTotal != null && bytesTotal > 0) {
-      bytePct = Math.min(100, ((bytesDone ?? 0) / bytesTotal) * 100);
+      bytePct = Math.min(99, Math.max(0, ((bytesDone ?? 0) / bytesTotal) * 100));
       const rateSuffix = bytesRate ? ` · ${formatBytes(bytesRate)}/s` : "";
-      byteText = `${formatBytes(bytesDone ?? 0)} / ${formatBytes(bytesTotal)}${rateSuffix}`;
+      byteText = t("sync.progress.diskEstimate", {value: `${formatBytes(bytesDone ?? 0)} / ${formatBytes(bytesTotal)}${rateSuffix}`});
     } else if (bytesDone != null && bytesDone > 0) {
       const rateSuffix = bytesRate ? ` · ${formatBytes(bytesRate)}/s` : "";
-      byteText = `${formatBytes(bytesDone)}${rateSuffix}`;
+      byteText = t("sync.progress.diskEstimate", {value: `${formatBytes(bytesDone)}${rateSuffix}`});
     }
   }
 

@@ -1,7 +1,7 @@
 # Simple UnrealGameSync
 
 A lightweight desktop GUI for running Perforce syncs on source-build Unreal
-Engine game projects on Windows. It replaces hand-rolled PowerShell scripts with
+Engine game projects on Windows, with a Debian 13 amd64 development preview. It replaces hand-rolled command scripts with
 a real interface: live sync progress, multi-workspace management, and one-click
 rollback to a previous changelist.
 
@@ -50,7 +50,7 @@ settings and planning files outside the submission; `.gitignore` is not a backup
 Image changes need visual review and an explicit hash update in
 `scripts/guards/reviewed-images.json`. The check has no automatic approval mode.
 
-- **Windows** (the tool targets the Windows UE development environment).
+- **Windows** (existing release) or **Debian 13 amd64** (development package, native desktop acceptance pending).
 - **Perforce command-line client (`p4`)** installed and on your `PATH`.
 - A workspace laid out as a source-build UE project:
   ```
@@ -58,7 +58,7 @@ Image changes need visual review and an explicit hash update in
     <YourGame>/                 # your game project directory (configurable name)
       Content/, Binaries/, ...
     UnrealEngine/
-      GenerateProjectFiles.bat
+      GenerateProjectFiles.bat     # Windows; GenerateProjectFiles.sh on Debian
       Engine/
   ```
   The game directory may sit at `<root>/<YourGame>` or
@@ -100,9 +100,12 @@ npm run tauri build
 Run the tests:
 
 ```bash
-npm run build && npx vitest run     # frontend
-cd src-tauri && cargo test          # backend
+npm run build && npm test           # frontend
+cargo test --locked --manifest-path src-tauri/Cargo.toml --lib # Rust unit tests
+npm run test:mock                   # actual P4/Git services using fake CLI
 ```
+
+The P4/Git dependency mock gate requires no real P4 server, remote Git repository or Unreal Editor. See [functional testing](docs/functional-testing.md) and [platform packaging](docs/platform-packaging.md).
 
 ## Tech stack
 
