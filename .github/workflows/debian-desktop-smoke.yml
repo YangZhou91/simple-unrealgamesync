@@ -21,7 +21,7 @@ jobs:
       - name: Install build and virtual desktop dependencies
         run: |
           apt-get update
-          apt-get install -y --no-install-recommends ca-certificates curl git build-essential pkg-config libssl-dev libwebkit2gtk-4.1-dev libayatana-appindicator3-dev librsvg2-dev patchelf xvfb xauth x11-utils xdotool imagemagick tesseract-ocr tesseract-ocr-eng fonts-dejavu-core fonts-liberation dbus-x11 openbox libgl1-mesa-dri
+          apt-get install -y --no-install-recommends ca-certificates curl git build-essential pkg-config libssl-dev libwebkit2gtk-4.1-dev libayatana-appindicator3-dev librsvg2-dev patchelf xvfb xauth x11-utils xdotool imagemagick tesseract-ocr tesseract-ocr-eng fonts-dejavu-core fonts-liberation fonts-noto-cjk dbus-x11 openbox libgl1-mesa-dri
       - uses: actions/checkout@v4
         with:
           fetch-depth: 0
@@ -135,9 +135,24 @@ jobs:
           done
           test "$settings" -eq 1
           cat "$E/settings-ocr.txt"
-          # Real backend IPC must have executed successfully as well.
-          grep -E 'cmd=get_workspaces.*ok|cmd=get_workspaces ok' "$E/application.log" > "$E/ipc-proof.txt"
-          test -s "$E/ipc-proof.txt"
+          # Native debug output uses "[cmd] NAME ok elapsed=..."; the file
+          # sink may instead use "cmd=NAME ok elapsed=...". Both are actual
+          # backend trace bookends, so require the successful commands, not
+          # just the frontend text. Preserve the isolated native logs.
+          logdir="$HOME/.local/share/com.simpleugs.app/logs"
+          mkdir -p "$E/native-app-logs"
+          proven=0
+          for n in $(seq 1 15); do
+            kill -0 "$app"
+            if [ -d "$logdir" ]; then find "$logdir" -maxdepth 1 -type f -name '*.log' -exec cp -- {} "$E/native-app-logs/" \;; fi
+            shopt -s nullglob
+            logs=("$E/application.log" "$E/native-app-logs/"*.log)
+            if grep -hE '(\[cmd\][[:space:]]+|cmd=)get_workspaces[[:space:]]+ok[[:space:]]+elapsed=' "${logs[@]}" > "$E/ipc-proof.txt" &&
+               grep -hE '(\[cmd\][[:space:]]+|cmd=)get_log_path[[:space:]]+ok[[:space:]]+elapsed=' "${logs[@]}" >> "$E/ipc-proof.txt"; then proven=1; break; fi
+            sleep 1
+          done
+          test "$proven" -eq 1
+          cat "$E/ipc-proof.txt"
           printf 'PASS: installed native app displayed dashboard and Settings; backend get_workspaces succeeded.\n' | tee "$E/result.txt"
           SMOKE
           chmod 755 /tmp/simpleugs-run-desktop.sh
