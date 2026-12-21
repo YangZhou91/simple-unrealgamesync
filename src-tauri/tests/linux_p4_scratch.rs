@@ -59,8 +59,35 @@ async fn native_p4_executor_sync_rollback_audit_cancel(){
  assert!(String::from_utf8_lossy(&opened.stdout).contains("#1 - edit"));
  let (no_op,_)=e.sync(&a,&ch,CancellationToken::new(),&opts,Arc::new(AtomicU64::new(0)),None,None,None).await.unwrap();
  assert_eq!(no_op,0);
+ // Pending deletion is intentional, not a missing-file repair.
+ assert!(std::process::Command::new(&p4).current_dir(aroot).args(["-s","delete","Game/Game.uproject"]).output().unwrap().status.success());
+ assert!(!aroot.join("Game/Game.uproject").exists());
+ let (deleted_noop,_)=e.sync(&a,&ch,CancellationToken::new(),&opts,Arc::new(AtomicU64::new(0)),None,None,None).await.unwrap();
+ assert_eq!(deleted_noop,0);
+ assert!(!aroot.join("Game/Game.uproject").exists());
+ // Missing opened edit is not recoverable to its unshelved contents.
+ // Do not silently pass or replace the missing local edit with depot bytes.
+ std::fs::remove_file(aroot.join("Game/Config/foo.ini")).unwrap();
+ let lost=e.sync(&a,&ch,CancellationToken::new(),&opts,Arc::new(AtomicU64::new(0)),None,None,None).await;
+ assert!(lost.unwrap_err().to_string().contains("opened files are missing locally"));
+ assert!(!aroot.join("Game/Config/foo.ini").exists());
+ let records=std::process::Command::new(&p4).current_dir(aroot).args(["-s","opened"]).output().unwrap();
+ let records=String::from_utf8_lossy(&records.stdout);
+ assert!(records.contains("foo.ini#1 - edit"));assert!(records.contains("Game.uproject#1 - delete"));
+ assert!(std::process::Command::new(&p4).current_dir(aroot).args(["-s","revert","Game/Game.uproject"]).output().unwrap().status.success());
+ // Restore the synthetic marker only to reuse the original audit fixture.
+ std::fs::write(aroot.join("Game/Config/foo.ini"),"RECOVERY_OPEN_MARKER").unwrap();
  // Restore only synthetic fixture state for the existing audit regression.
  assert!(std::process::Command::new(&p4).current_dir(aroot).args(["-s","revert","Game/Config/foo.ini"]).output().unwrap().status.success());
+ // A move/delete source may be absent while its move/add destination
+ // remains present. Verify both within a directory scope.
+ assert!(std::process::Command::new(&p4).current_dir(aroot).args(["-s","edit","Game/Source/Hello World.cpp"]).output().unwrap().status.success());
+ assert!(std::process::Command::new(&p4).current_dir(aroot).args(["-s","move","Game/Source/Hello World.cpp","Game/Source/Moved.cpp"]).output().unwrap().status.success());
+ let (moved_noop,_)=e.sync(&a,&ch,CancellationToken::new(),&opts,Arc::new(AtomicU64::new(0)),None,None,None).await.unwrap();
+ assert_eq!(moved_noop,0);
+ assert!(!aroot.join("Game/Source/Hello World.cpp").exists());
+ assert_eq!(contents("Game/Source/Moved.cpp"),"version1");
+ assert!(std::process::Command::new(&p4).current_dir(aroot).args(["-s","revert","Game/Source/..."]).output().unwrap().status.success());
  std::fs::remove_file(aroot.join("Game/Config/untracked.txt")).unwrap();
  assert!(std::process::Command::new(&p4).current_dir(aroot).args(["-s","clean","-d","Game/Config/Foo.ini"]).output().unwrap().status.success());
  let report=e.audit_workspace(&a,CancellationToken::new()).await.unwrap();assert!(report.categories.iter().all(|i|i.count==0));

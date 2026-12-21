@@ -40,6 +40,10 @@ impl Fixture{
   args.extend(["-d","-I","Game/Config/keep.ini","Game/Game.uproject","Game/Source/..."]);
   self.p4(false,&args,stdout,exit)
  }
+ fn opened_check(&self,stdout:&str)->Value{
+  self.p4(false,&["-ztag","fstat","-Ro","-F","^(action=delete | action=move/delete)","-T","clientFile","Game/Config/keep.ini","Game/Game.uproject","Game/Source/..."],stdout,0)
+ }
+ fn no_opened(&self)->Value{self.opened_check("warning: Game/Source/... - file(s) not opened on this client.\nexit: 0\n")}
  fn no_missing(&self)->Value{self.clean(true,"warning: Game/Source/... - no file(s) to reconcile.\nexit: 0\n",0)}
  fn scoped(&self,call:Value)->Vec<Value>{let mut calls=self.scope();calls.push(call);calls}
  fn p4(&self,progress:bool,args:&[&str],stdout:&str,exit:i32)->Value{
@@ -71,9 +75,9 @@ const RECON:[&str;7]=["reconcile","-n","-l","-I","Game/Config/...","Game/Source/
  calls.extend(a.scoped(a.p4(false,&["sync","-n",SYNC2[1],SYNC2[2],SYNC2[3]],OK_SYNC,0)));
  calls.extend(a.scoped(a.p4(false,&["sync","-N",SYNC2[1],SYNC2[2],SYNC2[3]],"info: Server network estimates: files added/updated/deleted=0/1/0, bytes added/updated=0/1234\nexit: 0\n",0)));
  calls.extend(a.scoped(a.p4(true,&SYNC2,OK_SYNC,0)));
- calls.push(a.no_missing());a.script(false,calls);
+ calls.push(a.no_missing());calls.push(a.no_opened());a.script(false,calls);
  b.script(false,vec![]);let executor=P4Executor::with_test_program(program());executor.check_connectivity(&a.ws).await.unwrap();
- let options=opts("2");let n=executor.dry_run_sync(&a.ws,&options,CancellationToken::new(),None).await.unwrap();assert_eq!(n,1);let bytes=executor.sync_n_total_bytes(&a.ws,&options).await;assert_eq!(bytes,Some(1234));let(ch,_)=events();let(files,_)=executor.sync(&a.ws,&ch,CancellationToken::new(),&options,Arc::new(AtomicU64::new(n)),None,None,bytes).await.unwrap();assert_eq!(files,1);a.assert_calls(false,26);b.assert_calls(false,0);
+ let options=opts("2");let n=executor.dry_run_sync(&a.ws,&options,CancellationToken::new(),None).await.unwrap();assert_eq!(n,1);let bytes=executor.sync_n_total_bytes(&a.ws,&options).await;assert_eq!(bytes,Some(1234));let(ch,_)=events();let(files,_)=executor.sync(&a.ws,&ch,CancellationToken::new(),&options,Arc::new(AtomicU64::new(n)),None,None,bytes).await.unwrap();assert_eq!(files,1);a.assert_calls(false,27);b.assert_calls(false,0);
 }
 #[tokio::test] async fn p4_connection_invalid_scope_fail_closed(){
  let a=Fixture::new("offline");a.script(false,vec![a.p4(false,&["info","-s"],"error: synthetic server offline\nexit: 1\n",1)]);let executor=P4Executor::with_test_program(program());assert!(executor.check_connectivity(&a.ws).await.is_err());let mut options=opts("2");options.exclusions=vec!["../outside".into()];assert!(executor.dry_run_sync(&a.ws,&options,CancellationToken::new(),None).await.is_err());a.assert_calls(false,1);
@@ -90,7 +94,7 @@ const RECON:[&str;7]=["reconcile","-n","-l","-I","Game/Config/...","Game/Source/
  let e=P4Executor::with_test_program(program());let report=e.audit_workspace(&a.ws,CancellationToken::new()).await.unwrap();let v=serde_json::to_value(report).unwrap();let group=v["categories"].as_array().unwrap().iter().find(|v|v["category"]=="unmapped").unwrap();assert_eq!(group["count"],1);a.assert_calls(false,4);
 }
 #[tokio::test] async fn p4_rollback_target_and_failure(){
- let a=Fixture::new("rollback");let mut calls=a.scoped(a.p4(true,&SYNC1,OK_SYNC,0));calls.push(a.no_missing());calls.extend(a.scoped(a.p4(true,&SYNC2,"error: synthetic locked\nexit: 1\n",1)));a.script(false,calls);let e=P4Executor::with_test_program(program());let(ch,v)=events();assert!(e.sync(&a.ws,&ch,CancellationToken::new(),&opts("1"),Arc::new(AtomicU64::new(1)),None,None,None).await.is_ok());assert!(e.sync(&a.ws,&ch,CancellationToken::new(),&opts("2"),Arc::new(AtomicU64::new(1)),None,None,None).await.is_err());assert!(!has(&v,"syncCompleted"));a.assert_calls(false,17);
+ let a=Fixture::new("rollback");let mut calls=a.scoped(a.p4(true,&SYNC1,OK_SYNC,0));calls.push(a.no_missing());calls.push(a.no_opened());calls.extend(a.scoped(a.p4(true,&SYNC2,"error: synthetic locked\nexit: 1\n",1)));a.script(false,calls);let e=P4Executor::with_test_program(program());let(ch,v)=events();assert!(e.sync(&a.ws,&ch,CancellationToken::new(),&opts("1"),Arc::new(AtomicU64::new(1)),None,None,None).await.is_ok());assert!(e.sync(&a.ws,&ch,CancellationToken::new(),&opts("2"),Arc::new(AtomicU64::new(1)),None,None,None).await.is_err());assert!(!has(&v,"syncCompleted"));a.assert_calls(false,18);
 }
 async fn wait_started(marker:PathBuf){tokio::time::timeout(Duration::from_secs(5),async{while !marker.exists(){tokio::time::sleep(Duration::from_millis(20)).await;}}).await.expect("mock child started");}
 #[tokio::test] async fn p4_cancel_started_child(){
@@ -109,14 +113,14 @@ async fn wait_started(marker:PathBuf){tokio::time::timeout(Duration::from_secs(5
  calls.push(a.clean(true,missing,0));
  let mut repair=a.clean(false,missing,0);
  repair["creates"]=json!([{"path":"Game/Game.uproject","content":"{}"},{"path":"Game/Source/recover.cpp","content":"version1"}]);
- calls.push(repair);calls.push(a.no_missing());a.script(false,calls);
+ calls.push(repair);calls.push(a.no_missing());calls.push(a.no_opened());a.script(false,calls);
  let e=P4Executor::with_test_program(program());let(ch,_)=events();
  let(files,_)=e.sync(&a.ws,&ch,CancellationToken::new(),&opts("1"),Arc::new(AtomicU64::new(0)),None,None,None).await.unwrap();
  assert_eq!(files,2);assert_eq!(fs::read_to_string(a.root.join("Game/Source/recover.cpp")).unwrap(),"version1");
  assert!(a.root.join("Game/Game.uproject").is_file());
  assert!(!a.root.join("Game/Config/skip.ini").exists());
  assert_eq!(fs::read_to_string(a.root.join("Game/Config/keep.ini")).unwrap(),"LOCAL_MODIFICATION");
- a.assert_calls(false,11);
+ a.assert_calls(false,12);
 }
 #[tokio::test] async fn p4_missing_recovery_not_complete_when_file_still_missing(){
  let a=Fixture::new("still-missing");
@@ -126,6 +130,19 @@ async fn wait_started(marker:PathBuf){tokio::time::timeout(Duration::from_secs(5
  let e=P4Executor::with_test_program(program());let(ch,v)=events();
  let r=e.sync(&a.ws,&ch,CancellationToken::new(),&opts("1"),Arc::new(AtomicU64::new(0)),None,None,None).await;
  assert!(r.is_err());assert!(!has(&v,"syncCompleted"));a.assert_calls(false,11);
+}
+#[tokio::test] async fn p4_lost_opened_edit_requires_review(){
+ let a=Fixture::new("lost-edit");
+ fs::remove_file(a.root.join("Game/Config/keep.ini")).unwrap();
+ let mut calls=a.scoped(a.p4(true,&SYNC1,"warning: //depot/Game/... - file(s) up-to-date.\nexit: 0\n",0));
+ calls.push(a.no_missing());
+ calls.push(a.opened_check(&format!("info1: clientFile {}/Game/Config/keep.ini\nexit: 0\n",a.ws.root_path.replace('\\',"/"))));
+ a.script(false,calls);
+ let e=P4Executor::with_test_program(program());let(ch,v)=events();
+ let result=e.sync(&a.ws,&ch,CancellationToken::new(),&opts("1"),Arc::new(AtomicU64::new(0)),None,None,None).await;
+ assert!(result.unwrap_err().to_string().contains("opened files are missing locally"));
+ assert!(!a.root.join("Game/Config/keep.ini").exists());
+ assert!(!has(&v,"syncCompleted"));a.assert_calls(false,10);
 }
 #[tokio::test] async fn p4_scope_discovery_error_never_syncs(){
  let a=Fixture::new("scope-error");
