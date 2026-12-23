@@ -8,16 +8,38 @@ rollback to a previous changelist.
 Inspired by Epic's UnrealGameSync (UGS), but intentionally small and focused —
 just the sync workflow, no Swarm/metadata server required.
 
+## Interface / 界面预览
+
+Both language options use the same application interface. These screenshots show
+v2.0.0 rendered with fictional DemoGame workspaces and simulated sync data.
+
+### English
+
 <p align="center">
-  <img src="docs/screenshot-idle.png" alt="Simple UnrealGameSync idle dashboard: workspace sidebar, target changelist card, and UnrealEngine git card" width="880" />
+  <img src="docs/screenshot-en-idle.png" alt="Simple UnrealGameSync English dashboard, with Perforce project sync and UnrealEngine Git update" width="880" />
 </p>
+
+<details>
+<summary>English sync progress</summary>
 <p align="center">
-  <img src="docs/screenshot-running.png" alt="Running sync: five-step pipeline, byte-level progress bar, and live log stream" width="880" />
+  <img src="docs/screenshot-en-running.png" alt="English synchronization progress, showing five steps, progress and Perforce logs" width="880" />
 </p>
+</details>
+
+### 中文
+
+<p align="center">
+  <img src="docs/screenshot-zh-idle.png" alt="简体中文主界面：工作区、Perforce 同步及 UnrealEngine Git 更新" width="880" />
+</p>
+
+<details>
+<summary>中文同步进度</summary>
+<p align="center">
+  <img src="docs/screenshot-zh-running.png" alt="简体中文同步进度：五个步骤、实时进度和 Perforce 日志" width="880" />
+</p>
+</details>
 
 ## Features
-
-Screenshots show fictional DemoGame workspaces and generated test data.
 
 - **One-click sync** — closes the running UE editor, cleans the `Content/Developers`
   directory, runs `p4 sync`, and regenerates project files in a single flow.

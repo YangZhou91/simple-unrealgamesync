@@ -1,5 +1,13 @@
 [
   {
+    "path": "docs/screenshot-en-idle.png",
+    "sha256": "dc02f0fd6cca5292d4049a63abb49bb62c7b1bde007d6f2d796cb606439d4f7a"
+  },
+  {
+    "path": "docs/screenshot-en-running.png",
+    "sha256": "4421b9caa1e1bdad466d729389503f6dd6e7120f005fc1dc6cbb9f23adec8b54"
+  },
+  {
     "path": "docs/screenshot-history.png",
     "sha256": "d88d1f9f7d9bc534e1cb8d9bf98b83aea197a06c8a3143bc9fbf386351a4af77"
   },
@@ -18,6 +26,14 @@
   {
     "path": "docs/screenshot-running.png",
     "sha256": "f22ac92d23d4ec018b881b8988502ed35ca6d0e342856d13dee1f533566ba545"
+  },
+  {
+    "path": "docs/screenshot-zh-idle.png",
+    "sha256": "7ae0c948299071118e2c38877ce2542b2ef50bd17e26c1a82365abb3fee4041f"
+  },
+  {
+    "path": "docs/screenshot-zh-running.png",
+    "sha256": "a126ce50a6b77ba219ed8e014dc3d5250414765f262e86cd7630b04b85c39519"
   },
   {
     "path": "src-tauri/icons/128x128.png",
@@ -76,12 +92,12 @@
     "sha256": "0d03782de37cbcc323370bcc57118bd358e76e6045dc2b31004e2e09e5bc9264"
   },
   {
-    "path": "tests/visual/baselines/idle.png",
-    "sha256": "4325960aa307234b96117bc3f9b6337c1a2781dfa7a54c0c3674386823858dd9"
-  },
-  {
     "path": "tests/visual/baselines/idle-no-path.png",
     "sha256": "6f45b6e7c2670f0e6226b28b948cbaf3eb2ca35e9330e24a728218de816d39e3"
+  },
+  {
+    "path": "tests/visual/baselines/idle.png",
+    "sha256": "4325960aa307234b96117bc3f9b6337c1a2781dfa7a54c0c3674386823858dd9"
   },
   {
     "path": "tests/visual/baselines/light.png",
